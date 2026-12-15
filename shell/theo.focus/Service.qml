@@ -5,11 +5,12 @@ import "Model.js" as Model
 
 // Headless singleton for theo.focus. Polls `focus status --json` every 10 s
 // (and right after its own actions), and from what changed between polls:
-//   - notifies 2 min before an unlock expires, on re-lock, and when a penalty ends
+//   - notifies 2 min before an unlock or scroll time ends, on re-lock, and when a penalty ends
 //   - closes Hyprland windows matching a re-locked group's webapp_classes
 //   - queues new penalties for the full-screen overlay (Overlay.qml)
-// Opens the floating terminal for `focus unlock` / `focus appeal <id>` and runs
-// `focus lock all`. Contract: docs/ARCHITECTURE.md §10 in the focus repo.
+// Opens the floating terminal for `focus unlock` / `focus scroll` /
+// `focus appeal <id>` and runs `focus lock all`. Contract:
+// docs/ARCHITECTURE.md §10 and §15 in the focus repo.
 //
 // Dev overrides (environment of the Quickshell process; unset in production):
 //   FOCUS_BIN              focus CLI           (default /usr/local/bin/focus)
@@ -342,6 +343,10 @@ Item {
 
   function openUnlock() { root._terminal(["unlock"]) }
 
+  // Scroll time (§15): `focus scroll --pause` asks how many minutes, or adds
+  // to / stops a running session. No judge.
+  function openScroll() { root._terminal(["scroll"]) }
+
   function appeal(id) {
     if (id !== undefined && id !== null && id !== "") {
       if (!Model.safeId(String(id))) { console.warn("theo.focus: refusing odd penalty id"); return }
@@ -378,7 +383,7 @@ Item {
       warning: root.view.warning, overlayOpen: root.overlayOpen,
       overlayQueue: root.overlayQueue.map(function(p) { return p.id }),
       shown: Object.keys(root._memo.shown), focusBin: root.focusBin,
-      lastOkAt: root.lastOkAt
+      lastOkAt: root.lastOkAt, scroll: root.status ? root.status.scroll : null
     }
   }
 
@@ -413,12 +418,13 @@ Item {
   }
 
   // ------------------------------------------------------------------- IPC
-  // omarchy-shell theo.focus unlock|lockAll|appeal|refresh|status|dismiss
+  // omarchy-shell theo.focus unlock|scroll|lockAll|appeal|watch|refresh|status|dismiss
 
   IpcHandler {
     target: "theo.focus"
 
     function unlock(): void { root.openUnlock() }
+    function scroll(): void { root.openScroll() }
     function lockAll(): void { root.lockAll() }
     function appeal(): void { root.appealLatest() }
     function watch(): void { root.openWatch() }

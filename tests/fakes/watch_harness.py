@@ -113,7 +113,7 @@ class FakeDaemon:
     def _group(gid, g):
         return {"id": gid, "label": g.get("label", gid), "enabled": g.get("enabled", True),
                 "unlockable": True, "locked": True, "unlocked_until": None, "used_today_min": 0,
-                "daily_minutes": 40, "max_minutes": 20, "cooldown_until": None,
+                "daily_minutes": 40, "max_minutes": 20,
                 "webapp_classes": g.get("webapp_classes", []), "title_patterns": g.get("title_patterns", []),
                 "hosts_count": 0, "url_block": g.get("url_block", []), "url_allow": g.get("url_allow", [])}
 

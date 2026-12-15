@@ -204,17 +204,16 @@ class Appeals(Base):
         r2 = d.request({"op": "appeal", "penalty": pid, "reason": "again please"})
         self.assertEqual(r2["error"], "unknown_penalty")
 
-    def test_deny_cooldown(self):
-        d, pid = self.make(DENY)
+    def test_deny_has_no_cooldown(self):
+        d, pid = self.make(DENY, GRANT)
         r = d.request({"op": "appeal", "penalty": pid, "reason": "it was work, honestly"})
         self.assertEqual(r["decision"], "deny")
         self.assertEqual(len(d.request({"op": "status"})["penalties"]), 1)
-        r2 = d.request({"op": "appeal", "penalty": pid, "reason": "it was work, honestly"})
-        self.assertEqual((r2["decision"], r2["rule"]), ("refused", "cooldown"))
-        self.assertAlmostEqual(r2["retry_after"], d.events("appeal_verdict")[0]["t"] + 300, delta=1)
-        self.assertEqual(d.events("refused")[-1], {**d.events("refused")[-1],
-                                                   "penalty": pid, "rule": "cooldown"})
-        self.assertEqual(len(d.judge_calls()), 1)
+        r2 = d.request({"op": "appeal", "penalty": pid, "reason": "here is the paper I had open"})
+        self.assertEqual(r2["decision"], "grant")    # appealing again right away reaches the judge
+        self.assertEqual(d.request({"op": "status"})["penalties"], [])
+        self.assertEqual(d.events("refused"), [])
+        self.assertEqual(len(d.judge_calls()), 2)
 
     def test_ask_reply_and_rules(self):
         d, pid = self.make(ASK, GRANT)

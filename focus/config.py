@@ -123,7 +123,6 @@ def url_host(pattern: str) -> str:
 class Limits:
     max_unlock_minutes: int = 20
     daily_minutes: int = 40
-    deny_cooldown_minutes: int = 5
     judge_calls_per_hour: int = 8
     max_followups: int = 3
 
@@ -195,6 +194,14 @@ class LearnCfg:
 
 
 @dataclass
+class ScrollCfg:
+    """Judge-free daily scroll time shared by a few groups (§15)."""
+    label: str = "Scroll time"
+    daily_minutes: int = 0           # 0 = off (also the default without a [scroll] section)
+    groups: list = field(default_factory=list)
+
+
+@dataclass
 class Config:
     user: str = "theo"
     mode: str = "light"
@@ -208,6 +215,15 @@ class Config:
     groups: dict = field(default_factory=dict)   # id -> Group, file order
     watch: WatchCfg = field(default_factory=WatchCfg)
     learn: LearnCfg = field(default_factory=LearnCfg)
+    scroll: ScrollCfg = field(default_factory=ScrollCfg)
+
+    def scroll_groups(self) -> list:
+        """The enabled groups scroll time opens, in [scroll] order."""
+        return [gid for gid in self.scroll.groups
+                if gid in self.groups and self.groups[gid].enabled]
+
+    def scroll_enabled(self) -> bool:
+        return self.scroll.daily_minutes > 0 and bool(self.scroll_groups())
 
     def cap(self, g: Group) -> int:
         """Effective per-grant cap for a group."""
@@ -363,7 +379,6 @@ def from_dict(data: dict):
     cfg.limits = Limits(
         max_unlock_minutes=r.int(lim, "max_unlock_minutes", 20, w, lo=1, hi=1440),
         daily_minutes=r.int(lim, "daily_minutes", 40, w, hi=1440),
-        deny_cooldown_minutes=r.int(lim, "deny_cooldown_minutes", 5, w, hi=1440),
         judge_calls_per_hour=r.int(lim, "judge_calls_per_hour", 8, w, hi=1000),
         max_followups=r.int(lim, "max_followups", 3, w, hi=20),
     )
@@ -449,6 +464,27 @@ def from_dict(data: dict):
             webapp_classes=r.regexes(gt, "webapp_classes", w),
             title_patterns=r.regexes(gt, "title_patterns", w),
         )
+
+    st = r.table(data, "scroll", "")
+    w = "scroll."
+    scroll_groups = []
+    for gid in r.strlist(st, "groups", w):
+        g = cfg.groups.get(gid)
+        if g is None:
+            r.err(f"{w}groups: unknown group {gid!r} dropped")
+        elif not g.unlockable:
+            r.err(f"{w}groups: {gid!r} is not unlockable, dropped")
+        elif gid not in scroll_groups:
+            scroll_groups.append(gid)
+    scroll_label = st.get("label", "Scroll time")
+    if not isinstance(scroll_label, str) or not scroll_label.strip() or len(scroll_label) > 40:
+        r.err(f"{w}label: expected a short string")
+        scroll_label = "Scroll time"
+    cfg.scroll = ScrollCfg(
+        label=scroll_label.strip(),
+        daily_minutes=r.int(st, "daily_minutes", 0, w, hi=1440),
+        groups=scroll_groups,
+    )
 
     wt = r.table(data, "watch", "")
     w = "watch."

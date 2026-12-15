@@ -43,6 +43,7 @@ LOG_TYPES = [
     "restore", "hosts_error", "list_update", "list_error", "judge_error",
     "penalty", "penalty_end", "appeal", "appeal_verdict",
     "learn_review", "learn_add", "learn_remove", "learn_remove_request", "learn_error",
+    "scroll", "scroll_end",
 ]
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_UNREACHABLE, EXIT_INTERRUPT = 0, 1, 2, 3, 130
@@ -53,6 +54,8 @@ usage: focus [command] [options]
   focus [status] [--json]               what is blocked right now
   focus unlock [group] [-m MIN] [reason…]
                                         ask the judge to unlock a group
+  focus scroll [MIN]                    scroll time: open the scroll groups (no judge)
+  focus scroll stop                     end scroll time now and get the rest back
   focus lock [group|all]                lock again now (default: all)
   focus log [-n N] [--today] [--all] [--json]
                                         timeline of recent events
@@ -66,8 +69,8 @@ usage: focus [command] [options]
                                         ask the judge to remove a learned site
   focus learn [--json]                  run a review of watched sites now
 
-unlock, appeal and learned remove also take --pause (wait for Enter before
-exiting, for floating terminals).
+unlock, scroll, appeal and learned remove also take --pause (wait for Enter
+before exiting, for floating terminals).
 """
 
 
@@ -427,9 +430,6 @@ def unlock_problem(g, status, now):
         return "%s isn't blocked (disabled in the config)." % label
     if not g.get("unlockable", True):
         return "%s can't be unlocked." % label
-    cd = g.get("cooldown_until")
-    if cd and _num(cd) > now:
-        return "%s was denied recently. You can ask again at %s." % (label, clock(_num(cd), now))
     left = budget_left(g)
     if left is not None and left < 1:
         msg = "No %s time left today (%s of %s min used)." % (
@@ -447,6 +447,202 @@ def unknown_group_text(name, groups):
     if learned:
         ids = (ids + " " if ids else "") + "+%d learned" % learned
     return "No group called '%s'.%s" % (name, (" Groups: %s." % ids) if ids else "")
+
+
+# --------------------------------------------------------------------------
+# scroll time (§15): a judge-free daily allowance shared by a few groups
+
+SCROLL_PICK = object()        # pick_group's answer when scroll time was chosen
+SCROLL_MAX = 1440             # the daemon accepts 1–1440 minutes per request
+SCROLL_NOT_SET_UP = "Scroll time isn't set up ([scroll] in /etc/focus/config.toml)."
+SCROLL_TOO_OLD = "focusd is too old for scroll time; reinstall."
+_DIGITS_RE = re.compile(r"^[0-9]{1,6}$")
+
+
+def scroll_of(status):
+    """status.scroll, or None from a daemon too old to send one."""
+    s = (status or {}).get("scroll")
+    return s if isinstance(s, dict) else None
+
+
+def scroll_enabled(status):
+    """status.scroll when scroll time is on in the config, else None."""
+    s = scroll_of(status)
+    return s if s is not None and s.get("enabled") else None
+
+
+def scroll_label(status):
+    return (scroll_of(status) or {}).get("label") or "Scroll time"
+
+
+def scroll_active(s, now):
+    """The running session, or None (also when it has just run out)."""
+    a = (s or {}).get("active")
+    if isinstance(a, dict) and _num(a.get("until")) > now:
+        return a
+    return None
+
+
+def scroll_left(s):
+    return max(0, int(_num((s or {}).get("left_today_min"))))
+
+
+def scroll_names(status, ids=None):
+    """'Reddit, X, LinkedIn' for the given ids (default: every scroll group)."""
+    labels = labels_of(status)
+    members = [sg for sg in (scroll_of(status) or {}).get("groups") or [] if isinstance(sg, dict)]
+    for sg in members:
+        if sg.get("id"):
+            labels[sg["id"]] = sg.get("label") or labels.get(sg["id"]) or sg["id"]
+    if ids is None:
+        ids = [sg.get("id") for sg in members]
+    return ", ".join(labels.get(i) or str(i) for i in ids if i)
+
+
+def scroll_refund(active, now):
+    """Minutes back if the session stopped now: floor((until − now)/60), clamped."""
+    back = max(0, int(math.floor((_num(active.get("until")) - now) / 60)))
+    if active.get("minutes") is not None:
+        back = min(back, max(0, int(_num(active.get("minutes")))))
+    return back
+
+
+def scroll_used_up_text(s, status, now):
+    msg = "No scroll time left today (%s of %s min used)." % (
+        fmt_min(s.get("used_today_min")), fmt_min(s.get("daily_minutes")))
+    ds = (status or {}).get("day_start")
+    if ds:   # the day restarts at the same wall-clock time as it started
+        msg += " It resets at %s." % time.strftime("%H:%M", time.localtime(_num(ds)))
+    return msg
+
+
+def judge_unlocked_ids(status):
+    return {u.get("group") for u in (status or {}).get("unlocks") or [] if isinstance(u, dict)}
+
+
+def scroll_only(g, status):
+    """Open only through scroll time, with no judge unlock of its own."""
+    return (bool(g.get("scroll")) and not g.get("locked", True)
+            and g.get("id") not in judge_unlocked_ids(status))
+
+
+def scroll_failure(resp):
+    """CliExit for an error reply to scroll or scroll_stop."""
+    code = resp.get("error")
+    if code == "budget":
+        msg = resp.get("message") or "No scroll time left today."
+        if resp.get("retry_after"):
+            msg += " It resets at %s." % time.strftime("%H:%M", time.localtime(_num(resp.get("retry_after"))))
+        return CliExit(EXIT_FAIL, msg, to_stderr=False)
+    if code == "not_enabled":
+        return CliExit(EXIT_FAIL, SCROLL_NOT_SET_UP, to_stderr=False)
+    if code == "unknown_op":
+        return CliExit(EXIT_FAIL, "focus: " + SCROLL_TOO_OLD)
+    return CliExit(EXIT_FAIL, "focus: " + error_text(resp))
+
+
+def scroll_minutes_arg(text):
+    if not _DIGITS_RE.match(text) or not 1 <= int(text) <= SCROLL_MAX:
+        raise CliExit(EXIT_USAGE, "focus: scroll minutes must be a whole number from 1 to %d "
+                      "(`focus scroll stop` ends it)." % SCROLL_MAX)
+    return int(text)
+
+
+def range_text(high):
+    return "1–%d" % high if high > 1 else "1"
+
+
+def ask_minutes(question, high, stop_ok):
+    """Prompt until we get a whole number in 1..high, or 0 when stop_ok."""
+    out(c(question, "bold"))
+    if high >= 1:
+        hint = "(a whole number from %s%s; Ctrl-C to cancel)" % (
+            "1 to %d" % high if high > 1 else "1", ", or 0 to stop" if stop_ok else "")
+    else:
+        hint = "(0 stops it; Ctrl-C keeps it on)"
+    while True:
+        text = read_line(c("> ", "cyan")).strip()
+        if _DIGITS_RE.match(text):
+            n = int(text)
+            if (stop_ok and n == 0) or 1 <= n <= high:
+                return n
+        out(c(hint, "dim"))
+
+
+def scroll_send(minutes, status):
+    resp = request({"op": "scroll", "minutes": minutes})
+    if not resp.get("ok"):
+        raise scroll_failure(resp)
+    label = scroll_label(status)
+    granted = int(_num(resp.get("granted_minutes"), minutes))
+    requested = int(_num(resp.get("requested_minutes"), minutes))
+    if granted < requested:
+        out(c("You asked for %d min; only %d were left today." % (requested, granted), "yellow"))
+    until = resp.get("until")
+    when = " (until %s)" % clock(_num(until)) if until else ""
+    if resp.get("extended"):
+        text = "%s extended by %d min%s." % (label, granted, when)
+    else:
+        ids = resp.get("groups") if isinstance(resp.get("groups"), list) else None
+        names = scroll_names(status, ids or None)
+        text = "%s on for %d min%s%s." % (label, granted, when, ": " + names if names else "")
+    left = resp.get("left_today_min")
+    if left is not None:
+        text += " None left today." if _num(left) < 1 else " %s min left today." % fmt_min(left)
+    out(c(text, "green", "bold"))
+    return EXIT_OK
+
+
+def scroll_stop(status):
+    resp = request({"op": "scroll_stop"})
+    if not resp.get("ok"):
+        raise scroll_failure(resp)
+    label = scroll_label(status)
+    if not resp.get("stopped"):
+        out("%s isn't on." % label)
+        return EXIT_OK
+    text = "%s ended" % label
+    back = int(_num(resp.get("refunded_min")))
+    if back > 0:
+        text += "; %d min back" % back
+    if resp.get("left_today_min") is not None:
+        text += " (%s min left today)" % fmt_min(resp.get("left_today_min"))
+    out(text + ".")
+    return EXIT_OK
+
+
+def scroll_interactive(st, now, preset=None):
+    """The `focus scroll` flow without MIN (also reached from the unlock picker)."""
+    s = scroll_of(st)
+    if s is None:
+        raise CliExit(EXIT_FAIL, "focus: " + SCROLL_TOO_OLD)
+    if not s.get("enabled"):
+        raise CliExit(EXIT_FAIL, SCROLL_NOT_SET_UP, to_stderr=False)
+    if preset is not None:
+        return scroll_send(min(preset, SCROLL_MAX), st)
+    label = scroll_label(st)
+    left = scroll_left(s)
+    high = min(left, SCROLL_MAX)
+    active = scroll_active(s, now)
+    if active:
+        until = _num(active.get("until"))
+        back = scroll_refund(active, now)
+        out("%s is on: %s left (until %s)." % (label, minutes_text(until - now), clock(until, now)))
+        stop = "0 = stop now and get %d back" % back if back else "0 = stop now"
+        if high >= 1:
+            question = "Add how many minutes? (%s, %s)" % (range_text(high), stop)
+        else:
+            question = "Add how many minutes? (none left to add today; %s)" % stop
+        n = ask_minutes(question, high, stop_ok=True)
+        return scroll_stop(st) if n == 0 else scroll_send(n, st)
+    if left < 1:
+        raise CliExit(EXIT_FAIL, scroll_used_up_text(s, st, now), to_stderr=False)
+    parts = [label, scroll_names(st),
+             "%s of %s min left today" % (fmt_min(left), fmt_min(s.get("daily_minutes"))),
+             "no judge"]
+    out(" · ".join(p for p in parts if p))
+    n = ask_minutes("How many minutes? (%s)" % range_text(high), high, stop_ok=False)
+    return scroll_send(n, st)
 
 
 # --------------------------------------------------------------------------
@@ -480,9 +676,6 @@ def refusal_text(resp, label, now):
     rule = resp.get("rule") or ""
     retry = resp.get("retry_after")
     at = clock(_num(retry), now) if retry else None
-    if rule == "cooldown":
-        text = "%s was denied recently." % label
-        return text + (" You can ask again at %s." % at if at else "")
     if rule == "budget":
         text = "Not enough %s time left today." % label
         return text + (" It resets at %s." % at if at else "")
@@ -574,6 +767,18 @@ def cmd_status(args):
                                                   clock(_num(u.get("until")), now)),
                      None))
 
+    # Scroll time: a running session sits with the unlocks, otherwise its
+    # budget goes after the Today row. Its groups are `locked: false` without
+    # a judge unlock, so they show up here rather than under Unlocked/Locked.
+    scroll = scroll_enabled(st)
+    scroll_on = scroll_active(scroll, now) if scroll else None
+    if scroll_on:
+        until = _num(scroll_on.get("until"))
+        ids = scroll_on.get("groups") if isinstance(scroll_on.get("groups"), list) else None
+        parts = ["on", "%s left" % mmss(until - now), "until %s" % clock(until, now),
+                 scroll_names(st, ids), "%s min left today" % fmt_min(scroll_left(scroll))]
+        rows.append(("Scroll", " · ".join(p for p in parts if p), None))
+
     locked = [g for g in groups if g.get("enabled", True) and g.get("locked")]
     text = ", ".join(group_label(g) for g in locked if not g.get("learned"))
     learned = sum(1 for g in locked if g.get("learned"))
@@ -593,6 +798,9 @@ def cmd_status(args):
     if used_learned:
         used.append("+%d learned (%s min)" % (len(used_learned), fmt_min(sum(used_learned))))
     rows.append(("Today", " · ".join(used) if used else "no unlocks yet", None))
+    if scroll and not scroll_on:
+        rows.append(("Scroll", "%s of %s min left today" % (
+            fmt_min(scroll_left(scroll)), fmt_min(scroll.get("daily_minutes"))), None))
 
     pens = sorted((p for p in st.get("penalties") or [] if _num(p.get("until")) > now),
                   key=lambda p: _num(p.get("since")), reverse=True)
@@ -629,31 +837,49 @@ def monitor_silent(w, now):
 
 
 def fit_info(info, room):
-    """Shorten a ' · '-separated note to fit, dropping it if nothing fits."""
-    if len(info) <= room:
-        return info
-    head = info.split(" · ")[0]
-    return head if len(head) <= room else ""
+    """Shorten a ' · '-separated note to fit by dropping parts from the end
+    (all of it if not even the first part fits)."""
+    parts = info.split(" · ")
+    while parts:
+        text = " · ".join(parts)
+        if len(text) <= room:
+            return text
+        parts.pop()
+    return ""
 
 
 def pick_group(groups, status, now):
     """Numbered list of unlockable groups (§9). Already-unlocked ones are
-    offered too: the daemon extends them (§6)."""
+    offered too: the daemon extends them (§6). When scroll time is on (§15)
+    an `s)` entry follows; choosing it returns SCROLL_PICK instead of a group."""
     candidates = [g for g in groups if g.get("enabled", True) and g.get("unlockable", True)]
     ready, blocked = [], []
     for g in candidates:
         problem = unlock_problem(g, status, now)
         (blocked if problem else ready).append((g, problem))
-    if not ready:
+
+    scroll = scroll_enabled(status)
+    scroll_on = scroll_active(scroll, now) if scroll else None
+    scroll_state = None                  # None (off / old daemon), "on", "ready" or "used"
+    if scroll:
+        scroll_state = "on" if scroll_on else ("ready" if scroll_left(scroll) >= 1 else "used")
+    scroll_usable = scroll_state in ("on", "ready")
+    slabel = scroll_label(status)
+
+    if not ready and not scroll_usable:
         for g, problem in blocked:
             out(c(problem, "dim"))
+        if scroll_state == "used":
+            out(c(scroll_used_up_text(scroll, status, now), "dim"))
         raise CliExit(EXIT_FAIL, "Nothing can be unlocked right now.", to_stderr=False)
 
     def name(g):
         if g.get("locked", True):
             return group_label(g)
-        left = _num(g.get("unlocked_until")) - now
-        return "%s (unlocked, %s left — extend)" % (group_label(g), minutes_text(left))
+        until = _num(g.get("unlocked_until"))
+        if scroll_only(g, status):
+            return "%s (in scroll time)" % group_label(g)   # time left is on the s) line
+        return "%s (unlocked, %s left — extend)" % (group_label(g), minutes_text(until - now))
 
     # A long list of learned sites must not push the rest off a small terminal:
     # show a few (unlocked ones first, so they can be extended); the others can
@@ -666,7 +892,8 @@ def pick_group(groups, status, now):
 
     out(c("Unlock which group?", "bold"))
     listed = numbered + [g for g, _ in blocked]
-    name_w = min(max(len(name(g)) for g in listed), 24)
+    widths = [len(name(g)) for g in listed] + ([len(slabel)] if scroll_state else [])
+    name_w = min(max(widths or [0]), 26)
     for i, g in enumerate(numbered, 1):
         left = budget_left(g)
         info = "%s min left today" % fmt_min(left) if left is not None else ""
@@ -676,19 +903,36 @@ def pick_group(groups, status, now):
         info = fit_info(info, width() - len("  %d) %s  " % (i, label)))
         out(("  %d) %s  %s" % (i, label, c(info, "dim"))).rstrip())
     for g, problem in blocked:
-        cd = g.get("cooldown_until")
-        why = ("cooldown until %s" % clock(_num(cd), now)) if cd and _num(cd) > now \
-            else "no time left today"
-        out(c("     %s  %s" % (name(g).ljust(name_w), why), "dim"))
+        out(c("     %s  no time left today" % name(g).ljust(name_w), "dim"))
     if hidden > 0:
         out(c("     +%d more learned site%s: type a name or domain"
               % (hidden, "" if hidden == 1 else "s"), "dim"))
+    if scroll_state == "used":
+        out(c("     %s  none left today" % slabel.ljust(name_w), "dim"))
+    elif scroll_state:
+        if scroll_on:
+            info = "on, %s left — %s" % (
+                minutes_text(_num(scroll_on.get("until")) - now),
+                "add more or stop" if scroll_left(scroll) >= 1 else "stop early")
+        else:
+            info = " · ".join(p for p in (
+                "%s of %s min left" % (fmt_min(scroll_left(scroll)),
+                                       fmt_min(scroll.get("daily_minutes"))),
+                scroll_names(status), "no judge") if p)
+        label = slabel.ljust(name_w)
+        info = fit_info(info, width() - len("  s) %s  " % label))
+        out(("  s) %s  %s" % (label, c(info, "dim"))).rstrip())
 
     while True:
         choice = read_line(c("> ", "cyan")).strip()
         if not choice:
             continue
-        if choice.isdigit() and 1 <= int(choice) <= len(numbered):
+        if scroll_state and choice.lower() in ("s", "scroll", slabel.lower()):
+            if scroll_usable:
+                return SCROLL_PICK
+            out(c(scroll_used_up_text(scroll, status, now), "dim"))
+            continue
+        if _DIGITS_RE.match(choice) and 1 <= int(choice) <= len(numbered):
             return numbered[int(choice) - 1]
         g = find_group(groups, choice)
         if g is not None:
@@ -698,7 +942,8 @@ def pick_group(groups, status, now):
             out(c(unlock_problem(g, status, now) or
                   "%s isn't locked." % group_label(g), "dim"))
             continue
-        out(c("(type a number from the list; Ctrl-C to cancel)", "dim"))
+        out(c("(type a number from the list%s; Ctrl-C to cancel)"
+              % (" or s" if scroll_usable else ""), "dim"))
 
 
 def cmd_unlock(args):
@@ -718,6 +963,9 @@ def cmd_unlock(args):
     groups = st.get("groups") or []
     if group_arg is None:
         g = pick_group(groups, st, now)
+        if g is SCROLL_PICK:
+            # The picker may have sat open for a while: decide on fresh numbers.
+            return scroll_interactive(get_status(), _now(), preset=args.minutes)
     else:
         g = find_group(groups, group_arg)
         if g is None:
@@ -727,7 +975,9 @@ def cmd_unlock(args):
             raise CliExit(EXIT_FAIL, problem, to_stderr=False)
     label = group_label(g)
     gid = g.get("id")
-    was_unlocked = g.get("enabled", True) and not g.get("locked", True)
+    # Open only through scroll time = no judge unlock to extend (§15).
+    was_unlocked = (g.get("enabled", True) and not g.get("locked", True)
+                    and not scroll_only(g, st))
 
     if reason is None:
         reason = ask_text("Why do you need %s right now?" % label)
@@ -744,16 +994,7 @@ def cmd_unlock(args):
         out(c("%s %s %s min%s." % (label, verb, fmt_min(mins), when), "green", "bold"))
 
     def on_deny(resp):
-        text = "Denied."
-        try:
-            st2 = request({"op": "status"}, timeout=5)
-            g2 = find_group(st2.get("groups") or [], gid) if st2.get("ok") else None
-            cd = g2 and g2.get("cooldown_until")
-            if cd and _num(cd) > _now():
-                text += " You can ask again at %s." % clock(_num(cd))
-        except CliExit:
-            pass
-        out(c(text, "yellow"))
+        out(c("Denied.", "yellow"))
 
     return judge_loop(req, label, on_grant, on_deny, "focus unlock %s" % gid)
 
@@ -829,8 +1070,15 @@ def cmd_lock(args):
         err("focus: " + error_text(resp))
         return EXIT_FAIL
     locked = resp.get("locked") or []
+    scroll_note = ""
+    if resp.get("scroll_stopped"):
+        back = int(_num(resp.get("refunded_min")))
+        scroll_note = "%s stopped%s." % (scroll_label(st), "; %d min back" % back if back else "")
     if locked:
-        out("Locked %s." % ", ".join(labels.get(x, x) for x in locked))
+        out("Locked %s.%s" % (", ".join(labels.get(x, x) for x in locked),
+                              " " + scroll_note if scroll_note else ""))
+    elif scroll_note:
+        out(scroll_note)
     elif gid == "all":
         out("Everything was already locked.")
     else:
@@ -853,7 +1101,7 @@ def cmd_groups(args):
             state, style = "off", "dim"
         elif not g.get("locked"):
             until = _num(g.get("unlocked_until"))
-            state, style = "unlocked", "green"
+            state, style = ("scroll" if scroll_only(g, st) else "unlocked"), "green"
             if until > now:
                 bits.append("%s left" % mmss(until - now))
         else:
@@ -862,9 +1110,6 @@ def cmd_groups(args):
             if not g.get("unlockable", True):
                 bits.append("never unlockable")
             else:
-                cd = g.get("cooldown_until")
-                if cd and _num(cd) > now:
-                    bits.append("cooldown until %s" % clock(_num(cd), now))
                 if g.get("daily_minutes") is not None:
                     bits.append("%s/%s min today" % (fmt_min(g.get("used_today_min")),
                                                      fmt_min(g.get("daily_minutes"))))
@@ -881,7 +1126,30 @@ def cmd_groups(args):
                                    c(state.ljust(8), style) if style else state.ljust(8),
                                    " · ".join(bits))
         out(line.rstrip())
+    scroll = scroll_enabled(st)
+    if scroll:
+        scroll_on = scroll_active(scroll, now)
+        bits = ["on, %s left" % mmss(_num(scroll_on.get("until")) - now)] if scroll_on else []
+        bits += [scroll_names(st), "%s/%s min today" % (fmt_min(scroll.get("used_today_min")),
+                                                         fmt_min(scroll.get("daily_minutes"))),
+                 c("no judge", "dim")]
+        out()
+        out("%s  %s" % (scroll_label(st), " · ".join(b for b in bits if b)))
     return EXIT_OK
+
+
+def cmd_scroll(args):
+    what = (args.what or "").strip()
+    if what.lower() == "stop":
+        st = request({"op": "status"})         # only for the label; unreachable → exit 3
+        return scroll_stop(st if st.get("ok") else {})
+    if what:
+        minutes = scroll_minutes_arg(what)
+        st = request({"op": "status"})         # group labels for the answer
+        return scroll_send(minutes, st if st.get("ok") else {})
+    require_tty("no minutes given")
+    st = get_status()
+    return scroll_interactive(st, _now())
 
 
 def describe_event(e, labels, now):
@@ -983,6 +1251,24 @@ def describe_event(e, labels, now):
         return "asked to unblock %s: %s" % (e.get("domain"), q(e.get("reason"))), None
     if t == "learn_error":
         return "site review failed: %s" % one_line(e.get("error")), "red"
+    if t == "scroll":
+        mins, until = e.get("minutes"), e.get("until")
+        text = "scroll time %s %s min" % ("extended by" if e.get("extended") else "on for",
+                                          fmt_min(mins))
+        if until:
+            text += ", until %s" % clock(_num(until), now)
+        if not e.get("extended") and isinstance(e.get("groups"), list) and e["groups"]:
+            text += " (%s)" % ", ".join(lab(x) for x in e["groups"])
+        if e.get("requested") is not None and _num(e.get("requested")) > _num(mins):
+            text += "; asked for %s" % fmt_min(e.get("requested"))
+        return text, "green"
+    if t == "scroll_end":
+        by = e.get("by")
+        why = {"expire": "time up", "user": "by you", "shutdown": "focusd stopping",
+               "config": "config changed"}.get(by, by)
+        back = int(_num(e.get("refund")))
+        return "scroll time ended%s%s" % (" (%s)" % why if why else "",
+                                          ", %d min back" % back if back else ""), None
     rest = {k: v for k, v in e.items() if k not in ("t", "type")}
     return "%s %s" % (t, one_line(json.dumps(rest, ensure_ascii=False), 90) if rest else ""), None
 
@@ -1375,6 +1661,10 @@ def build_parser(cmd):
     elif cmd == "appeal":
         p.add_argument("--pause", action="store_true", help="wait for Enter before exiting")
         p.add_argument("words", nargs="*", metavar="[penalty-id] [reason…]")
+    elif cmd == "scroll":
+        p.add_argument("--pause", action="store_true", help="wait for Enter before exiting")
+        p.add_argument("what", nargs="?", metavar="MIN|stop",
+                       help="minutes of scroll time, or 'stop' to end it now")
     elif cmd == "lock":
         p.add_argument("group", nargs="?", help="group id or 'all' (default)")
     elif cmd == "log":
@@ -1398,6 +1688,7 @@ def build_parser(cmd):
 COMMANDS = {
     "status": cmd_status,
     "unlock": cmd_unlock,
+    "scroll": cmd_scroll,
     "lock": cmd_lock,
     "log": cmd_log,
     "groups": cmd_groups,

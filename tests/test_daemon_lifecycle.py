@@ -296,11 +296,11 @@ class Protocol(Base):
         st = d.request({"op": "status"})
         self.assertEqual(set(st), {"ok", "version", "mode", "now", "started", "day_start",
                                    "groups", "unlocks", "lists", "judge_calls_last_hour",
-                                   "penalties", "health", "watch"})
+                                   "penalties", "health", "scroll", "watch"})
         self.assertEqual(st["health"], [])
         self.assertEqual(set(st["groups"][0]), {
             "id", "label", "enabled", "unlockable", "locked", "unlocked_until",
-            "used_today_min", "daily_minutes", "max_minutes", "cooldown_until",
+            "used_today_min", "daily_minutes", "max_minutes",
             "webapp_classes", "hosts_count", "url_block", "url_allow", "title_patterns"})
         self.assertLessEqual(st["day_start"], st["now"])
         self.assertLess(st["now"] - st["day_start"], 86400 + 3600)

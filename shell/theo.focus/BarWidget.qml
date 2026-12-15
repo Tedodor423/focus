@@ -5,10 +5,12 @@ import qs.Ui
 import "Model.js" as Model
 
 // Bar item for the focus blocker. A quiet lock when everything is locked,
-// "󰿆 YouTube 12m +1" while unlocks run (soonest expiry first), "󰂭 n" for
-// active penalties, and the alert glyph in the urgent colour when focusd is
-// unreachable or the screen monitor stopped reporting (tooltip says which).
-// Left click: floating terminal with `focus unlock`. Right click: lock all now.
+// "󰿆 YouTube 12m +1" while unlocks run (soonest expiry first; a scroll time
+// session is one entry, "Scroll time 12m"), "󰂭 n" for active penalties, and
+// the alert glyph in the urgent colour when focusd is unreachable or the
+// screen monitor stopped reporting (tooltip says which).
+// Left click: floating terminal with `focus unlock` (its picker also offers
+// scroll time). Right click: lock all now (also ends scroll time).
 // Middle click: appeal the newest penalty, or `focus watch` when there is none.
 BarWidget {
   id: root

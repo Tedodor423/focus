@@ -23,7 +23,7 @@ import traceback
 from . import config, judge, learn, paths, render, version
 from .config import penalty_domain, under_any, url_host
 from .lists import Lists, dnslog_check
-from .state import EventLog, State, day_start, hhmm, next_day_start, scrub
+from .state import EventLog, State, day_start, hhmm, next_day_start, scroll_used, scrub
 
 SESSION_TTL = 600
 MAX_REQUEST = 64 * 1024
@@ -162,9 +162,53 @@ class Daemon:
     def _day_start(self, now):
         return day_start(now, self.cfg.day_starts_at)
 
+    def scroll_open(self):
+        """Group ids the scroll-time session opens (§15); empty when it's off."""
+        sc = self.state.scroll
+        return list(sc["groups"]) if sc else []
+
+    def open_ids(self):
+        """Groups unlocked by the judge or by scroll time, judge unlocks first."""
+        return list(self.state.unlocks) + [g for g in self.scroll_open()
+                                           if g not in self.state.unlocks]
+
     def locked_ids(self):
+        opened = set(self.open_ids())
         return {gid for gid, g in self.cfg.groups.items()
-                if g.enabled and gid not in self.state.unlocks}
+                if g.enabled and gid not in opened}
+
+    def scroll_used_today(self, now):
+        start = self._day_start(now)
+        return scroll_used(self.events.since(start, {"scroll", "scroll_end"}), start)
+
+    def _end_scroll(self, now, by):
+        """Under the lock: end the scroll session. Returns (refund, groups now locked).
+        The caller saves and reconciles."""
+        sc = self.state.scroll
+        if sc is None:
+            return 0, []
+        refund = 0 if by == "expire" else max(0, min(sc["minutes"], int((sc["until"] - now) // 60)))
+        self.state.scroll = None
+        self.log("scroll_end", by=by, since=sc["since"], minutes=sc["minutes"], refund=refund)
+        # What actually comes back today: a session from before the day start
+        # gets back at most what it was charged today (state.scroll_used).
+        start = self._day_start(now)
+        if refund and sc["since"] < start:
+            refund = min(refund, sum(int(e["minutes"]) for e in self.events.since(start, {"scroll"})
+                                     if e.get("since") == sc["since"] and _num(e.get("minutes"))))
+        return refund, [g for g in sc["groups"] if g not in self.state.unlocks]
+
+    def _stop_scroll(self, now):
+        """End a running session by hand → (stopped, refund). An expired one
+        that reconcile hasn't caught yet ends as "expire"."""
+        sc = self.state.scroll
+        if sc is None:
+            return False, 0
+        if sc["until"] <= now:
+            self._end_scroll(now, "expire")
+            return False, 0
+        refund, _ = self._end_scroll(now, "user")
+        return True, refund
 
     def used_map(self, now):
         used = collections.Counter()
@@ -186,7 +230,7 @@ class Daemon:
         return next((p for p in self.state.penalties if p.get("id") == pid), None)
 
     def unlocked_url_hosts(self):
-        return {url_host(u) for gid in self.state.unlocks if gid in self.cfg.groups
+        return {url_host(u) for gid in self.open_ids() if gid in self.cfg.groups
                 for u in self.cfg.groups[gid].url_block}
 
     def penalty_domains(self):
@@ -244,18 +288,24 @@ class Daemon:
                     del self.state.unlocks[gid]
                     self.log("expire", group=gid)
                     changed = True
+            sc = self.state.scroll
+            if sc is not None:
+                valid = set(self.cfg.scroll_groups()) if self.cfg.scroll_enabled() else set()
+                keep = [g for g in sc["groups"] if g in valid]
+                if sc["until"] <= now:
+                    self._end_scroll(now, "expire")
+                    changed = True
+                elif not keep:
+                    self._end_scroll(now, "config")
+                    changed = True
+                elif keep != sc["groups"]:
+                    sc["groups"] = keep
+                    changed = True
             for p in list(self.state.penalties):
                 if p["until"] <= now:
                     self.state.penalties.remove(p)
                     self.log("penalty_end", id=p["id"], by="expire")
                     changed = True
-            active = {p["id"] for p in self.state.penalties}
-            for pid in [k for k in self.state.appeal_cooldowns if k not in active]:
-                del self.state.appeal_cooldowns[pid]
-                changed = True
-            for gid in [k for k, t in self.state.cooldowns.items() if t < now - 86400]:
-                del self.state.cooldowns[gid]
-                changed = True
             for sid in [k for k, s in self.sessions.items()
                         if not s.busy and s.touched + SESSION_TTL < now]:
                 del self.sessions[sid]
@@ -269,7 +319,8 @@ class Daemon:
 
     def _deadline_passed(self, now):
         return (any(u["until"] <= now for u in self.state.unlocks.values())
-                or any(p["until"] <= now for p in self.state.penalties))
+                or any(p["until"] <= now for p in self.state.penalties)
+                or (self.state.scroll is not None and self.state.scroll["until"] <= now))
 
     def reload(self):
         self._cfg_stat = _stat(paths.config_file())
@@ -391,6 +442,9 @@ class Daemon:
             for gid in list(self.state.unlocks):
                 self.log("lock", group=gid, by="shutdown")
             self.state.unlocks.clear()
+            if self.state.scroll is not None:
+                now = time.time()
+                self._end_scroll(now, "expire" if self.state.scroll["until"] <= now else "shutdown")
             self.sessions.clear()
             self._save()
             try:
@@ -473,18 +527,20 @@ class Daemon:
                                 for gid, g in cfg.groups.items()}
                 self._counts_key = counts_key
             live = {gid: u for gid, u in st.unlocks.items() if u["until"] > now}
+            sc = st.scroll if st.scroll and st.scroll["until"] > now else None
+            scrolling = set(sc["groups"]) if sc else set()
             groups = []
             for gid, g in cfg.groups.items():
                 u = live.get(gid)
-                cd = st.cooldowns.get(gid)
-                cd_until = cd + cfg.limits.deny_cooldown_minutes * 60 if cd is not None else None
+                ends = [x for x in (u["until"] if u else None,
+                                    sc["until"] if gid in scrolling else None) if x is not None]
                 groups.append({
                     "id": gid, "label": g.label, "enabled": g.enabled,
-                    "unlockable": g.unlockable, "locked": g.enabled and u is None,
-                    "unlocked_until": u["until"] if u else None,
+                    "unlockable": g.unlockable, "locked": g.enabled and not ends,
+                    "unlocked_until": max(ends) if ends else None,
+                    **({"scroll": True} if gid in scrolling and g.enabled else {}),
                     "used_today_min": used.get(gid, 0), "daily_minutes": cfg.daily(g),
                     "max_minutes": cfg.cap(g),
-                    "cooldown_until": cd_until if cd_until and cd_until > now else None,
                     "webapp_classes": list(g.webapp_classes),
                     "hosts_count": self._counts.get(gid, 0),
                     "url_block": list(g.url_block), "url_allow": list(g.url_allow),
@@ -503,12 +559,83 @@ class Daemon:
                 "penalties": [dict(p) for p in sorted(st.penalties, key=lambda p: p["since"])
                               if p["until"] > now],
                 "health": self.health(),
+                "scroll": self.scroll_status(now, sc),
                 "watch": {"mode": cfg.watch.mode,
                           "title_interval_seconds": cfg.watch.title_interval_seconds,
                           "last_seen": self.watch_last_seen,
                           "last": dict(self.watch_last) if self.watch_last else None,
                           "flags_today": self.flags_today(now)},
             }
+
+    def scroll_status(self, now, sc):
+        """status.scroll (§15); `sc` = the live session or None."""
+        cfg = self.cfg
+        enabled = cfg.scroll_enabled()
+        daily, used = cfg.scroll.daily_minutes, self.scroll_used_today(now)
+        return {
+            "enabled": enabled, "label": cfg.scroll.label, "daily_minutes": daily,
+            "used_today_min": used, "left_today_min": max(0, daily - used),
+            "groups": [{"id": gid, "label": cfg.groups[gid].label}
+                       for gid in cfg.scroll_groups()] if enabled else [],
+            "active": {"since": sc["since"], "until": sc["until"], "minutes": sc["minutes"],
+                       "groups": list(sc["groups"])} if sc else None,
+        }
+
+    # ---- scroll time (§15): no judge, no rate limit
+
+    def op_scroll(self, req):
+        minutes = req.get("minutes")
+        if not isinstance(minutes, int) or isinstance(minutes, bool) or not 1 <= minutes <= 1440:
+            raise Fail("bad_request", "'minutes' must be an integer from 1 to 1440")
+        with self.lock:
+            if self.stopping:
+                raise Fail("internal", "focusd is stopping")
+            now, cfg = time.time(), self.cfg
+            label = cfg.scroll.label
+            if not cfg.scroll_enabled():
+                raise Fail("not_enabled", f"{label} is not set up")
+            daily, used = cfg.scroll.daily_minutes, self.scroll_used_today(now)
+            if daily - used < 1:
+                raise Fail("budget", f"No {label.lower()} left today ({used} of {daily} min used).",
+                           retry_after=next_day_start(now, cfg.day_starts_at),
+                           used_today_min=used, daily_minutes=daily)
+            granted = min(minutes, daily - used)
+            groups = cfg.scroll_groups()
+            sc = self.state.scroll
+            if sc is not None and sc["until"] <= now:
+                self._end_scroll(now, "expire")
+                sc = None
+            extended = sc is not None
+            if extended:
+                sc["until"] += granted * 60
+                sc["minutes"] += granted
+                sc["groups"] = groups
+            else:
+                sc = self.state.scroll = {"since": now, "until": now + granted * 60,
+                                          "minutes": granted, "groups": groups}
+            self.log("scroll", minutes=granted, requested=minutes, until=sc["until"],
+                     groups=list(groups), extended=extended, since=sc["since"])
+            self._save()
+            self.reconcile()
+            used += granted
+            return {"ok": True, "granted_minutes": granted, "requested_minutes": minutes,
+                    "until": sc["until"], "extended": extended, "groups": list(groups),
+                    "used_today_min": used, "left_today_min": max(0, daily - used)}
+
+    def op_scroll_stop(self, req):
+        with self.lock:
+            now = time.time()
+            before = self.open_ids()
+            had = self.state.scroll is not None
+            stopped, refund = self._stop_scroll(now)
+            if had:
+                self._save()
+                self.reconcile()
+            after = set(self.open_ids())
+            return {"ok": True, "stopped": stopped, "refunded_min": refund,
+                    "locked": [g for g in before if g not in after] if stopped else [],
+                    "left_today_min": max(0, self.cfg.scroll.daily_minutes
+                                          - self.scroll_used_today(now))}
 
     # ---- unlock / reply / appeal
 
@@ -540,14 +667,9 @@ class Daemon:
         return None
 
     def _unlock_rules(self, g, now):
-        """Hard rules 2–5 → (rule, message, retry_after) or None."""
-        lim = self.cfg.limits
+        """Hard rules 2–4 → (rule, message, retry_after) or None."""
         if not g.unlockable:
             return "not_unlockable", f"{g.label} cannot be unlocked.", None
-        cd = self.state.cooldowns.get(g.id)
-        if cd is not None and now < cd + lim.deny_cooldown_minutes * 60:
-            until = cd + lim.deny_cooldown_minutes * 60
-            return "cooldown", f"{g.label} was denied recently. Try again after {hhmm(until)}.", until
         used, daily = self.used_map(now).get(g.id, 0), self.cfg.daily(g)
         if daily - used < 1:
             return ("budget", f"No {g.label} time left today ({used} of {daily} min used).",
@@ -594,7 +716,7 @@ class Daemon:
             if p is None or p["until"] <= now:
                 raise Fail("unknown_penalty", f"no active penalty {pid!r}")
             sess = Session("appeal", pid)
-            rule = self._appeal_rules(pid, now)
+            rule = self._rate_limit(now)
             if rule:
                 return self._refused(sess.id, *rule, penalty=pid)
             reason = self._text(req, "reason", 3)
@@ -603,13 +725,6 @@ class Daemon:
             self.log("appeal", session=sess.id, penalty=pid, reason=reason)
             job = self._prepare_round(sess, now)
         return self._judge_round(sess, job)
-
-    def _appeal_rules(self, pid, now):
-        cd = self.state.appeal_cooldowns.get(pid)
-        until = cd + self.cfg.limits.deny_cooldown_minutes * 60 if cd is not None else 0
-        if cd is not None and now < until:
-            return "cooldown", f"This appeal was denied recently. Try again after {hhmm(until)}.", until
-        return self._rate_limit(now)
 
     def op_reply(self, req):
         sid = req.get("session")
@@ -636,14 +751,14 @@ class Daemon:
                 if self.learn.site(sess.target) is None:
                     self.sessions.pop(sid, None)
                     raise Fail("unknown_site", "that site is no longer on the learned list")
-                rule = self._learn_remove_rules(sess.target, now)
+                rule = self._rate_limit(now)
                 target = {"domain": sess.target}
             else:
                 p = self.penalty(sess.target)
                 if p is None or p["until"] <= now:
                     self.sessions.pop(sid, None)
                     raise Fail("unknown_penalty", "the penalty is no longer active")
-                rule = self._appeal_rules(sess.target, now)
+                rule = self._rate_limit(now)
                 target = {"penalty": sess.target}
             if rule:
                 return self._refused(sid, *rule, **target)
@@ -666,12 +781,14 @@ class Daemon:
         if sess.kind == "unlock":
             group = cfg.groups[sess.target]
             used = self.used_map(now).get(sess.target, 0)
+            sc = self.state.scroll
+            scroll = dict(sc, groups=list(sc["groups"])) if sc and sc["until"] > now else None
 
             def build(ctx):
                 return judge.unlock_prompt(
                     now=now, cfg=cfg, group=group, requested=sess.requested, used=used,
                     today_events=today, active_penalties=pens, turns=sess.turns,
-                    final=final, context=ctx)
+                    final=final, context=ctx, scroll=scroll)
         elif sess.kind == "learn_remove":
             site = dict(self.learn.site(sess.target))
             usage = self.learn.usage_of(sess.target, cfg, now)
@@ -750,8 +867,6 @@ class Daemon:
         if g is None or not g.enabled:
             raise Fail("not_enabled", f"group {gid!r} is no longer enabled")
         if decision == "deny":
-            self.state.cooldowns[gid] = now
-            self._save()
             return resp
         used = self.used_map(now).get(gid, 0)
         remaining = cfg.daily(g) - used
@@ -778,7 +893,7 @@ class Daemon:
         return {**resp, "granted_minutes": granted, "until": until}
 
     def _apply_appeal(self, sess, v, final):
-        now, pid = time.time(), sess.target
+        pid = sess.target
         decision = v["decision"]
         if decision == "ask" and final:
             decision = "deny"
@@ -790,13 +905,10 @@ class Daemon:
             return resp
         self.sessions.pop(sess.id, None)
         if decision == "deny":
-            self.state.appeal_cooldowns[pid] = now
-            self._save()
             return resp
         p = self.penalty(pid)
         if p is not None:
             self.state.penalties.remove(p)
-            self.state.appeal_cooldowns.pop(pid, None)
             self.log("penalty_end", id=pid, by="appeal")
             self._save()
             self.reconcile()
@@ -830,13 +942,6 @@ class Daemon:
                 rule = e.args[0]
                 raise Fail("not_allowed", learn.GUARD_TEXT.get(rule, rule), rule=rule) from None
 
-    def _learn_remove_rules(self, domain, now):
-        cd = self.state.cooldowns.get(f"remove:{domain}")
-        until = cd + self.cfg.limits.deny_cooldown_minutes * 60 if cd is not None else 0
-        if cd is not None and now < until:
-            return "cooldown", f"That was denied recently. Try again after {hhmm(until)}.", until
-        return self._rate_limit(now)
-
     def op_learn_remove(self, req):
         raw, reason = req.get("domain"), req.get("reason")
         if not isinstance(raw, str) or not isinstance(reason, str):
@@ -847,7 +952,7 @@ class Daemon:
             if domain is None or self.learn.site(domain) is None:
                 raise Fail("unknown_site", f"{raw[:80]!r} is not on the learned list")
             sess = Session("learn_remove", domain)
-            rule = self._learn_remove_rules(domain, now)
+            rule = self._rate_limit(now)
             if rule:
                 return self._refused(sess.id, *rule, domain=domain)
             reason = self._text(req, "reason", 3)
@@ -858,7 +963,7 @@ class Daemon:
         return self._judge_round(sess, job)
 
     def _apply_learn_remove(self, sess, v, final):
-        now, domain = time.time(), sess.target
+        domain = sess.target
         decision = "deny" if v["decision"] == "ask" and final else v["decision"]
         self.log("learn_remove_verdict", session=sess.id, domain=domain, decision=decision,
                  message=v["message"])
@@ -867,10 +972,7 @@ class Daemon:
             sess.turns[-1][1] = v["message"]
             return resp
         self.sessions.pop(sess.id, None)
-        if decision == "deny":
-            self.state.cooldowns[f"remove:{domain}"] = now
-            self._save()
-        else:
+        if decision != "deny":
             site = self.learn.site(domain)
             if site is not None:
                 resp["site"] = dict(site)
@@ -886,14 +988,30 @@ class Daemon:
         with self.lock:
             if gid != "all" and gid not in self.cfg.groups:
                 raise Fail("unknown_group", f"unknown group {gid!r}")
+            now = time.time()
+            before = self.open_ids()
             targets = [g for g in self.state.unlocks if gid in ("all", g)]
             for g in targets:
                 del self.state.unlocks[g]
                 self.log("lock", group=g, by="user")
-            if targets:
+            stopped, refund, changed = False, 0, bool(targets)
+            sc = self.state.scroll
+            if sc is not None and sc["until"] <= now:
+                self._end_scroll(now, "expire")       # reconcile hasn't caught it yet
+                sc, changed = None, True
+            if sc is not None and (gid == "all" or gid in sc["groups"]):
+                changed = True
+                if gid != "all":
+                    sc["groups"] = [g for g in sc["groups"] if g != gid]
+                    self.log("lock", group=gid, by="user", scroll=True)
+                if gid == "all" or not sc["groups"]:
+                    stopped, refund = self._stop_scroll(now)
+            if changed:
                 self._save()
                 self.reconcile()
-            return {"ok": True, "locked": targets}
+            after = set(self.open_ids())
+            return {"ok": True, "locked": [g for g in before if g not in after],
+                    "scroll_stopped": stopped, "refunded_min": refund}
 
     def op_log(self, req):
         limit, since, types = req.get("limit", 50), req.get("since"), req.get("types")
@@ -992,7 +1110,7 @@ class Daemon:
 
 
 OPS = {"status", "unlock", "reply", "lock", "log", "observe", "penalize", "appeal",
-       "learn_status", "learn_run", "learn_add", "learn_remove"}
+       "learn_status", "learn_run", "learn_add", "learn_remove", "scroll", "scroll_stop"}
 
 
 # ---------------------------------------------------------------- socket

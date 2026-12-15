@@ -83,7 +83,6 @@ reconcile_seconds = 30
 [limits]
 max_unlock_minutes = 20    # cap per grant
 daily_minutes = 40         # default per-group daily budget (sum of granted minutes today)
-deny_cooldown_minutes = 5  # after a deny, that group cannot be requested again for this long
 judge_calls_per_hour = 8   # all groups combined; every judge invocation counts
 max_followups = 3          # max "ask" rounds per session; the round after the last one must decide
 
@@ -192,10 +191,11 @@ On start, and when they go stale, `lists.py` fetches each `[lists.*]` in a backg
 
 1. `unknown_group` / `not_enabled`
 2. `not_unlockable`
-3. `cooldown`: a deny for this group happened less than `deny_cooldown_minutes` ago
-4. `budget`: the group's remaining daily minutes are under 1
-5. `rate_limit`: `judge_calls_per_hour` reached
-6. reason length outside 3–2000 chars → error `bad_request`
+3. `budget`: the group's remaining daily minutes are under 1
+4. `rate_limit`: `judge_calls_per_hour` reached
+5. reason length outside 3–2000 chars → error `bad_request`
+
+There is no cooldown after a deny: Theo can ask again straight away (for example to give the fuller explanation the judge asked for). The judge sees today's denies with their times in the history, and the rate limit bounds retries.
 
 Requesting a group that's already unlocked is allowed and **extends** it: `until = max(until, now) + granted`.
 
@@ -232,7 +232,7 @@ The prompt (stdin) contains:
 - the `context_files` contents
 - the round number, and whether this is the final round
 
-**Judge failure** (nonzero exit, timeout, unparseable output or `is_error`): event `judge_error {error}`. The response is `decision:"error"` with a short message. No cooldown, but the call still counts toward the rate limit. The daemon must never crash because of the judge.
+**Judge failure** (nonzero exit, timeout, unparseable output or `is_error`): event `judge_error {error}`. The response is `decision:"error"` with a short message. The call still counts toward the rate limit. The daemon must never crash because of the judge.
 
 The judge runs **outside** the state lock, so `status` stays responsive while a judge call is in flight.
 
@@ -249,7 +249,7 @@ Refusals (error codes): `not_enforcing` (config `watch.mode` != `"enforce"`), `t
 2. is not equal to or under any `url_block` entry of a group that is **currently unlocked** (never override a judge's grant)
 3. it, or a name under it, appears in the DNS log (`/var/log/focus/dns/` today's and yesterday's files, read with a 50 MB cap, newest first) with `t` within the last 15 min. This stops a hallucinated domain from being blocked. If the log dir doesn't exist, drop the domain (`domain_dropped: "no_dnslog"`).
 
-**Appeals:** `{"op":"appeal","penalty":"<id>","reason":"…"}`. Hard rules in order: `unknown_penalty` (not active) → `cooldown` (an appeal for this penalty was denied < `deny_cooldown_minutes` ago) → `rate_limit` (shared with unlocks) → reason length 3–2000 (`bad_request`). Then a judge session exactly like unlock (same `reply` op, follow-up rounds, `ask` on the final round = deny). The appeal prompt contains: the current datetime, what the monitor saw (app, window title, the model's description, source, when), the penalty's remaining minutes, Theo's turns in `<theo>` tags, today's history (unlocks, penalties, appeals), and the instruction that the question is "was this actually work or a necessary short break?". `minutes` in the verdict is ignored. Grant → penalty ends now (event `penalty_end {id, by:"appeal"}`), plus event `appeal {penalty, decision}` for every verdict. The response shape is the same as unlock, without `granted_minutes`/`until`.
+**Appeals:** `{"op":"appeal","penalty":"<id>","reason":"…"}`. Hard rules in order: `unknown_penalty` (not active) → `rate_limit` (shared with unlocks) → reason length 3–2000 (`bad_request`). Then a judge session exactly like unlock (same `reply` op, follow-up rounds, `ask` on the final round = deny). The appeal prompt contains: the current datetime, what the monitor saw (app, window title, the model's description, source, when), the penalty's remaining minutes, Theo's turns in `<theo>` tags, today's history (unlocks, penalties, appeals), and the instruction that the question is "was this actually work or a necessary short break?". `minutes` in the verdict is ignored. Grant → penalty ends now (event `penalty_end {id, by:"appeal"}`), plus event `appeal {penalty, decision}` for every verdict. The response shape is the same as unlock, without `granted_minutes`/`until`.
 
 ## 7. Socket protocol (A implements, B and C consume)
 
@@ -264,8 +264,9 @@ Requests:
 - `{"op":"observe","verdict":"working"|"procrastinating"|"unclear"|"allowed"|"idle"|"undecided"|"error","source":"title"|"vision"|"unlock"|"idle","app":"…","class":"…","title":"…","description":"…","domain":"…","confidence":0.9,"streak":2}`: sent by focus-watch on every check (it doubles as a heartbeat). The daemon always updates `watch.last_seen`/`watch.last` in memory, but appends an `observe` event only when the verdict is `procrastinating`, or when (verdict, app, title) differs from the previous observe. String fields are truncated to 300 chars. Reply `{"ok":true}`
 - `{"op":"penalize","app":"…","title":"…","description":"…","source":"title"|"vision","domain":"…"|null,"reason":"…"}` → `{"ok":true,"penalty":{…record…}}` (§6b)
 - `{"op":"appeal","penalty":"p1a2b3c4","reason":"…"}` → like unlock (§6b)
+- `{"op":"scroll","minutes":15}`, `{"op":"scroll_stop"}` → scroll time, no judge (§15). Status also carries `scroll` (§15)
 
-Responses (every one has `ok`; errors are `{"ok":false,"error":"<code>","message":"…"}` with codes `bad_request`, `forbidden`, `unknown_op`, `unknown_group`, `not_enabled`, `unknown_session`, `unknown_penalty`, `not_enforcing`, `too_many_penalties`, `internal`):
+Responses (every one has `ok`; errors are `{"ok":false,"error":"<code>","message":"…"}` with codes `bad_request`, `forbidden`, `unknown_op`, `unknown_group`, `not_enabled`, `unknown_session`, `unknown_penalty`, `not_enforcing`, `too_many_penalties`, `budget` (scroll, §15), `internal`):
 
 - **status:**
 ```json
@@ -273,7 +274,7 @@ Responses (every one has `ok`; errors are `{"ok":false,"error":"<code>","message
  "day_start":1793858400.0,
  "groups":[{"id":"youtube","label":"YouTube","enabled":true,"unlockable":true,"locked":true,
             "unlocked_until":null,"used_today_min":15,"daily_minutes":40,"max_minutes":20,
-            "cooldown_until":null,"webapp_classes":["^chrome-(www\\.)?youtube\\.com__"],
+            "webapp_classes":["^chrome-(www\\.)?youtube\\.com__"],
             "hosts_count":0,"url_block":["youtube.com","youtu.be"],"url_allow":["music.youtube.com","youtube.com/embed"]}],
  "unlocks":[{"group":"youtube","label":"YouTube","since":1793899000.0,"until":1793899900.0,"minutes":15,"reason":"…"}],
  "lists":{"porn":{"entries":71234,"updated":1793800000.0}},
@@ -286,7 +287,7 @@ Responses (every one has `ok`; errors are `{"ok":false,"error":"<code>","message
 ```
 `status.health` = a list of short strings describing **persistent** problems, empty when all is well, e.g. `"hosts: refusing to write (two BEGIN markers)"`, `"policy: cannot write /etc/vivaldi/policies/managed/focus.json: …"`, `"config: last reload failed, using previous config"`, `"judge: not logged in"` (cleared by the next successful judge call). The bar plugin shows its warning state when it's non-empty. The daemon also prints every `*_error` event to stderr (journald).
 `watch.flags_today` = number of `observe` events since `day_start` with verdict `procrastinating`. `last_seen`/`last` are null until the first observe since daemon start. Group objects also carry `title_patterns`.
-- **unlock/reply:** `{"ok":true,"session":"ab12…","decision":"grant"|"deny"|"ask"|"refused"|"error","message":"…","granted_minutes":15,"until":1793899900.0,"rule":"cooldown","retry_after":1793899000.0}`. The `granted_minutes`/`until` fields are present only on grant, and `rule`/`retry_after` only on refused (`retry_after` where it applies). After grant, deny, refused or error the session is closed. On `ask` it stays open.
+- **unlock/reply:** `{"ok":true,"session":"ab12…","decision":"grant"|"deny"|"ask"|"refused"|"error","message":"…","granted_minutes":15,"until":1793899900.0,"rule":"rate_limit","retry_after":1793899000.0}`. The `granted_minutes`/`until` fields are present only on grant, and `rule`/`retry_after` only on refused (`retry_after` where it applies). After grant, deny, refused or error the session is closed. On `ask` it stays open.
 - **lock:** `{"ok":true,"locked":["youtube"]}`
 - **log:** `{"ok":true,"events":[ {event}, … ]}`, oldest first
 
@@ -305,10 +306,11 @@ One JSON object per line: `{"t": <epoch float>, "type": "...", ...}`. The types 
 - `observe {verdict, source, app, class, title, description, domain, confidence, streak}`
 - `penalty {id, until, domain, domain_dropped?, app, title, source, reason}`, `penalty_end {id, by: "expire"|"appeal"}`
 - `appeal {session, penalty, reason}` (request), `appeal_verdict {session, penalty, decision, message}`
+- `scroll {minutes, requested, until, groups, extended}`, `scroll_end {by, since, minutes, refund}` (§15)
 
 The log only grows by appending, with fsync on every write. Durations and budgets are computed from events plus state.json:
 ```json
-{"unlocks":{"youtube":{"since":…,"until":…,"minutes":15,"reason":"…"}},"cooldowns":{"youtube":<epoch>}}
+{"unlocks":{"youtube":{"since":…,"until":…,"minutes":15,"reason":"…"}}}
 ```
 
 ## 9. CLI `focus` (B)
@@ -402,7 +404,7 @@ Judge call: same invocation as §6 (a generic structured-call helper in judge.py
 - `{"op":"learn_status"}` → `{"ok":true,"mode":…,"sites":[…],"suggestions":[…],"rejected":[…],"last_review":…,"last_result":…,"candidates":[{key,minutes,domain,counts}]}` (candidates computed now, top 15).
 - `{"op":"learn_run"}` → runs a review now and waits (like a judge call), `{"ok":true,"result":{"added":[…],"kept":[…],"need_more_data":[…],"skipped":[{"candidate","rule"}],"suggested":[…]}}`. Error `not_learning` if mode is off, `busy` if one is running.
 - `{"op":"learn_add","domain":"…","label":"…"}` → adds a site by hand (`by:"user"`), through the same guards except minutes and the DNS check; removes it from `rejected`. Blocking more needs no judge.
-- `{"op":"learn_remove","domain":"…","reason":"…"}` → a **judge session** (same `reply` op, follow-ups and final-round rule, rate limit shared, deny cooldown per domain), question: "was blocking this site a mistake?". Grant → site removed and domain added to `rejected`. Removing a block must never be free, or it would be the easiest way around the system.
+- `{"op":"learn_remove","domain":"…","reason":"…"}` → a **judge session** (same `reply` op, follow-ups and final-round rule, rate limit shared), question: "was blocking this site a mistake?". Grant → site removed and domain added to `rejected`. Removing a block must never be free, or it would be the easiest way around the system.
 
 All model output is stripped of lone surrogates and control characters before it's stored. Page-derived text (app, window title, description, site label, stored reason) reaches the removal and appeal judges only inside escaped `<data>` tags, which their preamble declares untrusted.
 
@@ -420,6 +422,51 @@ URLBlocklist and the hosts file only act when a page loads, so a tab left open k
 - **Data.** focusd writes the final `block`/`allow` lists to `3rdparty.extensions.<id>` in the same `focus.json` as URLBlocklist, so learned sites and penalties are included. The extension reads them from `chrome.storage.managed`. Chromium applies a policy file about 5 s after it changes.
 - **Behaviour.** On a managed-storage change, browser start and a 1-minute alarm, tabs whose address is locked go to `blocked.html`, which returns to the address when it unlocks. `tabs.onUpdated` catches in-page navigation that never reaches URLBlocklist. `blocked.html` has a "Go back" button that steps over the locked history entry, since the browser's own Back lands on that entry and returns to `blocked.html`. `filters.mjs` mirrors Chromium's filter format and precedence. A block filter with a query is left to the browser; an allow filter with one is matched on host and path, because replacing a permitted page is the worse mistake.
 - **Incognito.** Browsers run an extension there only if the user allows it per browser, and no policy can grant that. `MandatoryExtensionsForIncognitoNavigation` makes incognito refuse to load pages until it is allowed. The manifest uses `"incognito": "split"` because a spanning extension cannot load its own page in an incognito tab.
+
+## 15. Scroll time: a judge-free daily allowance (A, B, C; added 2026-11-26)
+
+Theo has to be active on Reddit, X and LinkedIn to build a public profile. **Scroll time** is a daily allowance (45 min to start, to be lowered later by hand in the config) shared by those groups and spent in chunks Theo picks: ask for N minutes and all scroll groups open together, **with no judge and no rate limit**. When the time runs out they lock again (web apps close, extension re-locks tabs, exactly like an unlock ending). It is separate from the judge unlocks: scroll minutes don't count towards a group's `daily_minutes` and judge unlocks don't use scroll time.
+
+**Config** (`[scroll]`, optional; missing = off):
+```toml
+[scroll]
+label = "Scroll time"
+daily_minutes = 45          # 0 = off
+groups = ["reddit", "x", "linkedin"]
+```
+Each id must be a config group (not learned) that is `unlockable`; others are dropped with `config_error`. `cfg.scroll` = `ScrollCfg(label, daily_minutes, groups)`. Scroll is **enabled** when `daily_minutes > 0` and at least one listed group is enabled. Only enabled groups are opened.
+
+**State** (state.json): `"scroll": {"since", "until", "minutes", "groups": [ids]}` or absent. `minutes` = total granted in this session; `groups` = the groups it currently opens.
+
+**Budget:** `used_today_min` = Σ `scroll.minutes` events with `t ≥ day_start` − Σ `scroll_end.refund` events whose `since ≥ day_start`, never below 0 (`state.scroll_used(events, day_start)`, shared by daemon and judge). `left_today_min = max(0, daily_minutes − used)`. Minutes are charged when granted. Ending early refunds the whole unused minutes, `floor((until − now)/60)` clamped to `[0, minutes]`; expiry refunds 0.
+
+**Lock state:** a group is unlocked while it has a judge unlock **or** is in an active scroll session. Everything that asks "is it unlocked" (render, policy, extension lists, `unlocked_url_hosts` for penalties, status `locked`/`unlocked_until`) uses both. `unlocked_until` = the later of the two. Judge unlocks and scroll are independent: ending one leaves the other.
+
+**Ops (§7):**
+- `{"op":"scroll","minutes":N}`, N an integer 1–1440 (else `bad_request`). Scroll not enabled → error `not_enabled`. `left_today_min < 1` → error `budget` with `retry_after` = next day start and message "No scroll time left today (45 of 45 min used).". Else `granted = min(N, left)`. Not active: `since = now`, `until = now + granted*60`. Active: `until += granted*60`, `minutes += granted`. Either way `groups` = every enabled scroll group (re-opens any locked one by one). Event `scroll {minutes: granted, requested: N, until, groups, extended}`. Response `{"ok":true,"granted_minutes":g,"requested_minutes":N,"until":…,"extended":bool,"groups":[ids],"used_today_min":…,"left_today_min":…}`.
+- `{"op":"scroll_stop"}` → active: event `scroll_end {by:"user", since, minutes, refund}`, response `{"ok":true,"stopped":true,"refunded_min":r,"locked":[ids now locked],"left_today_min":…}`. Not active: `{"ok":true,"stopped":false,"refunded_min":0,"locked":[],"left_today_min":…}`.
+- `lock` with `"all"` also stops scroll (as `scroll_stop`). `lock` with a group in the active session removes it from `groups` (event `lock {group, by:"user", scroll:true}`); when none are left the session ends as `scroll_stop`. The response gains `"scroll_stopped": bool, "refunded_min": n`; `locked` lists every group that went from unlocked to locked (judge or scroll).
+- Reconcile: `until ≤ now` → `scroll_end {by:"expire", refund:0}`. Groups no longer valid after a config reload are dropped from the session; if none are left (or scroll is now disabled) → `scroll_end {by:"config"}` with a refund. Shutdown (SIGTERM) → `scroll_end {by:"shutdown"}` with a refund (fail closed, but Theo doesn't pay for a restart). An unclean restart keeps an unexpired session, like unlocks.
+
+**Status:** always has
+```json
+"scroll": {"enabled": true, "label": "Scroll time", "daily_minutes": 45, "used_today_min": 15, "left_today_min": 30,
+           "groups": [{"id": "reddit", "label": "Reddit"}, {"id": "x", "label": "X"}, {"id": "linkedin", "label": "LinkedIn"}],
+           "active": {"since": 1793899000.0, "until": 1793899900.0, "minutes": 15, "groups": ["reddit", "x", "linkedin"]}}
+```
+`active` is null when off. `groups` lists the enabled scroll groups (empty and `enabled: false` when off). `status.unlocks` stays **judge unlocks only**. Group objects opened by scroll have `locked: false` and `"scroll": true`.
+
+**Judge:** never called for scroll time. The unlock prompt for a group that is in `cfg.scroll.groups` adds a line with scroll time used/left today, and today's history lists `scroll` grants and early ends, so the judge can point plain browsing at scroll time and stay firm when it's used up.
+
+**Events (§8):** `scroll {minutes, requested, until, groups, extended}`, `scroll_end {by: "expire"|"user"|"shutdown"|"config", since, minutes, refund}`.
+
+**CLI (B):**
+- `focus scroll [MIN] [--pause]`: no MIN → needs a TTY. Shows `Scroll time · Reddit, X, LinkedIn · 30 of 45 min left today · no judge` and asks `How many minutes? (1–30)` (re-asks on junk or out of range). While active: `Scroll time is on: 12 min left (until 16:42).` and asks `Add how many minutes? (1–30, 0 = stop now and get 11 back)`. Success: `Scroll time on for 15 min (until 16:42): Reddit, X, LinkedIn. 30 min left today.` / `Scroll time extended by 10 min (until 16:52). 20 min left today.`; when the daemon granted less than asked, say so (`Only 20 min left today.`). Budget → `No scroll time left today (45 of 45 min used). It resets at 04:00.` exit 1. Not enabled → `Scroll time isn't set up ([scroll] in /etc/focus/config.toml).` exit 1.
+- `focus scroll stop [--pause]`: `Scroll time ended; 11 min back (41 min left today).` or `Scroll time isn't on.` (exit 0).
+- The `focus unlock` picker (Super+Alt+U) gets an `s) Scroll time` entry under the numbered groups when scroll is enabled: `30 of 45 min left · Reddit, X, LinkedIn · no judge`, or `on, 12 min left — add more or stop` while active, or a dim `none left today` line (not selectable) when used up. `s` (or `scroll`) runs the `focus scroll` flow. "Nothing can be unlocked right now" only when scroll can't be used either. A group open through scroll time is listed as `Reddit (in scroll time)`; picking it still asks the judge (a judge unlock on top).
+- `focus status`: a `Scroll` row when enabled: `on · 12:30 left · until 16:42 · Reddit, X, LinkedIn · 30 min left today`, else `30 of 45 min left today`. `focus lock` mentions a stopped scroll session and the minutes back. `focus log` describes `scroll`/`scroll_end` (both in `LOG_TYPES`). `focus groups` adds a scroll line.
+
+**Bar plugin (C):** parse `status.scroll`. An active session shows as **one** countdown entry (`Scroll time 12m`), sorted with judge unlocks by `until`; groups opened only by scroll are not listed one by one. Tooltip: `Scroll time · 12 min left (until 16:42) · Reddit, X, LinkedIn`, or `Scroll time: 30 of 45 min left today` when off. One warning notification 2 min before it ends (`Scroll time ends in 2 min`, body `Reddit, X, LinkedIn lock again. Their web app windows close.`). Re-lock handling (closing web apps, the "locked again" notification) is unchanged, since it works on group `locked` transitions. The plugin's terminal action accepts `scroll` like `unlock` (`focus scroll --pause`), for a future keybinding.
 
 ## 11. Hard safety rules for every agent
 

@@ -60,7 +60,7 @@ class ConfigChecks:
         self.assertTrue(self.c["browser"]["disable_doh"])
 
     def test_groups_valid(self):
-        self.assertEqual(list(self.groups)[:4], ["youtube", "reddit", "x", "instagram"])
+        self.assertEqual(list(self.groups)[:5], ["youtube", "reddit", "x", "tiktok", "instagram"])
         for gid, g in self.groups.items():
             self.assertRegex(gid, r"^[a-z0-9_-]{1,32}$")
             for key in ("label", "enabled", "unlockable", "hosts", "lists", "url_block", "url_allow",
@@ -79,9 +79,16 @@ class ConfigChecks:
     def test_linkedin_short_unlocks(self):
         g = self.groups["linkedin"]
         self.assertTrue(g["enabled"] and g["unlockable"])
-        self.assertEqual(g["max_minutes"], 5)
+        self.assertEqual(g["max_minutes"], 20)
         self.assertIn("linkedin.com", g["url_block"])
         self.assertIn("www.linkedin.com", g["hosts"])
+
+    def test_tiktok(self):
+        g = self.groups["tiktok"]
+        self.assertTrue(g["enabled"] and g["unlockable"])
+        self.assertEqual(g["url_block"], ["tiktok.com"])
+        self.assertIn("www.tiktok.com", g["hosts"])
+        self.assertTrue(re.search(g["webapp_classes"][0], "chrome-www.tiktok.com__-Default"))
 
     def test_policy_only_groups(self):
         self.assertEqual(self.groups["youtube"]["hosts"], [])
@@ -152,6 +159,14 @@ class ConfigChecks:
         ("(2) Home / X", "x"),
         ('Name on X: "hello" / X - Vivaldi', "x"),
         ("Xorg - ArchWiki - Vivaldi", None),
+        # TikTok
+        ("TikTok - Make Your Day - Vivaldi", "tiktok"),
+        ("(2) TikTok - Vivaldi", "tiktok"),
+        ("Funny cat compilation | TikTok - Vivaldi", "tiktok"),
+        ("Jane Doe (@janedoe) | TikTok", "tiktok"),
+        ("TikTok - Wikipedia - Vivaldi", None),
+        ("tiktok ban - Google Search - Vivaldi", None),
+        ("TikTokApi · GitHub - Vivaldi", None),
         # Instagram (feed only; a bare "Instagram" is also the DM inbox)
         ("Jane (@jane.doe) • Instagram photos and videos - Vivaldi", "instagram"),
         ('Jane on Instagram: "summer" - Vivaldi', "instagram"),
@@ -184,7 +199,6 @@ class ConfigChecks:
         ("streamer - Twitch", "d:Twitch"),
         ("Facebook - Wikipedia - Vivaldi", None),
         ("Twitch - Google Search - Vivaldi", None),
-        ("TikTok - Make Your Day - Vivaldi", "d:TikTok"),
         ("Stranger Things | Netflix - Vivaldi", "d:Netflix"),
         ("Netflix Prize data paper.pdf - Vivaldi", None),
         ("Prime Video: The Boys - Vivaldi", "d:Prime Video"),

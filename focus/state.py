@@ -3,13 +3,13 @@ and day arithmetic (contract §8).
 
 state.json:
   {"unlocks": {"youtube": {"since", "until", "minutes", "reason"}},
-   "cooldowns": {"youtube": <epoch of the last deny>},
    "penalties": [ {id, since, until, domain, app, title, description, source, reason} ],
-   "appeal_cooldowns": {"p1a2b3c4": <epoch of the last denied appeal>}}
+   "scroll": {"since", "until", "minutes", "groups": [ids]}}      (scroll only while active, §15)
 """
 
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -68,16 +68,44 @@ def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _finite(v) -> bool:
+    """json.loads accepts NaN/Infinity; a NaN `until` would never expire."""
+    return _num(v) and math.isfinite(v)
+
+
+def scroll_used(events, start: float) -> int:
+    """Scroll minutes charged today (§15): grants since `start`, minus refunds.
+    A session that began before `start` gets back at most what it was charged
+    today: the unused minutes are its last ones, so they come off the newest
+    grants first. Never below 0."""
+    used = 0
+    charged = {}                     # session start -> minutes charged today
+    for ev in events:
+        if not _finite(ev.get("t")) or ev["t"] < start:
+            continue
+        if ev.get("type") == "scroll" and _finite(ev.get("minutes")):
+            used += int(ev["minutes"])
+            if _finite(ev.get("since")):
+                charged[ev["since"]] = charged.get(ev["since"], 0) + int(ev["minutes"])
+        elif ev.get("type") == "scroll_end" and _finite(ev.get("refund")) and _finite(ev.get("since")):
+            refund = int(ev["refund"])
+            if ev["since"] < start:
+                refund = min(refund, charged.get(ev["since"], 0))
+            used -= refund
+    return max(0, used)
+
+
 class State:
     def __init__(self):
         self.unlocks = {}
-        self.cooldowns = {}
         self.penalties = []
-        self.appeal_cooldowns = {}
+        self.scroll = None           # {"since", "until", "minutes", "groups"} while active
 
     def to_json(self) -> dict:
-        return {"unlocks": self.unlocks, "cooldowns": self.cooldowns,
-                "penalties": self.penalties, "appeal_cooldowns": self.appeal_cooldowns}
+        out = {"unlocks": self.unlocks, "penalties": self.penalties}
+        if self.scroll is not None:
+            out["scroll"] = self.scroll
+        return out
 
     def save(self, path: str) -> None:
         """Atomic write, mode 0600 root: it holds unlock reasons and window
@@ -103,20 +131,25 @@ class State:
             return v if isinstance(v, dict) else {}
 
         for gid, u in table("unlocks").items():
-            if isinstance(u, dict) and _num(u.get("since")) and _num(u.get("until")):
+            if isinstance(u, dict) and _finite(u.get("since")) and _finite(u.get("until")):
                 minutes = u.get("minutes")
                 st.unlocks[gid] = {"since": float(u["since"]), "until": float(u["until"]),
-                                   "minutes": int(minutes) if _num(minutes) else 0,
+                                   "minutes": int(minutes) if _finite(minutes) else 0,
                                    "reason": str(u.get("reason") or "")}
-        for key, attr in (("cooldowns", "cooldowns"), ("appeal_cooldowns", "appeal_cooldowns")):
-            for k, v in table(key).items():
-                if _num(v):
-                    getattr(st, attr)[k] = float(v)
         pens = data.get("penalties")
         for p in pens if isinstance(pens, list) else []:
             if (isinstance(p, dict) and isinstance(p.get("id"), str)
-                    and _num(p.get("since")) and _num(p.get("until"))):
+                    and _finite(p.get("since")) and _finite(p.get("until"))):
                 st.penalties.append(p)
+        sc = data.get("scroll")
+        if isinstance(sc, dict) and _finite(sc.get("since")) and _finite(sc.get("until")):
+            groups = sc.get("groups")
+            groups = [g for g in groups if isinstance(g, str)] if isinstance(groups, list) else []
+            minutes = sc.get("minutes")
+            if groups:
+                st.scroll = {"since": float(sc["since"]), "until": float(sc["until"]),
+                             "minutes": max(0, int(minutes)) if _finite(minutes) else 0,
+                             "groups": list(dict.fromkeys(groups))}
         return st, None
 
 

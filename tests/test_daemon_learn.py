@@ -748,18 +748,17 @@ class LearnRemove(Base):
         self.assertEqual(self.rules(self.run_review(d)), {"news": "rejected"})
         self.assertNotIn(b"ok.example", d.hosts())
 
-    def test_deny_keeps_block_and_cools_down(self):
-        d = self.daemon(DENY, learned={"sites": [self.SITE]})
+    def test_deny_keeps_block_without_cooldown(self):
+        d = self.daemon(DENY, DENY, learned={"sites": [self.SITE]})
         r = self.remove(d)
         self.assertEqual(r["decision"], "deny")
         self.assertIn(b"0.0.0.0 ok.example", d.hosts())
-        r2 = self.remove(d)
-        self.assertEqual((r2["decision"], r2["rule"]), ("refused", "cooldown"))
-        self.assertAlmostEqual(r2["retry_after"], d.events("learn_remove_verdict")[-1]["t"] + 300, delta=1)
-        self.assertEqual(d.events("refused")[-1]["domain"], "ok.example")
-        self.assertEqual(len(d.judge_calls()), 1)
-        self.assertIn("remove:ok.example", d.state()["cooldowns"])
-        self.assertEqual(self.group(d, "l-ok-example")["cooldown_until"], None)  # unlocks are separate
+        r2 = self.remove(d)                      # asking again right away reaches the judge
+        self.assertEqual(r2["decision"], "deny")
+        self.assertIn(b"0.0.0.0 ok.example", d.hosts())
+        self.assertEqual(d.events("refused"), [])
+        self.assertEqual(len(d.judge_calls()), 2)
+        self.assertNotIn("cooldowns", d.state())
 
     def test_ask_reply_final_round_is_deny(self):
         d = self.daemon(ASK, learned={"sites": [self.SITE]})

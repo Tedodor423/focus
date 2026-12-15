@@ -54,18 +54,18 @@ class GrantDenyAsk(Base):
         self.assertEqual(d.events("verdict")[0]["decision"], "grant")
         self.assertEqual(d.state()["unlocks"]["reddit"]["minutes"], 12)
 
-    def test_deny_sets_cooldown(self):
-        d = self.daemon(DENY)
+    def test_deny_has_no_cooldown(self):
+        d = self.daemon(DENY, GRANT60)
         r = self.unlock(d)
         self.assertEqual((r["decision"], r["message"]), ("deny", "No."))
         self.assertNotIn("granted_minutes", r)
-        r2 = self.unlock(d)
-        self.assertEqual((r2["decision"], r2["rule"]), ("refused", "cooldown"))
-        deny_t = d.events("verdict")[0]["t"]
-        self.assertAlmostEqual(r2["retry_after"], deny_t + 300, delta=1)
-        self.assertAlmostEqual(self.group(d, "reddit")["cooldown_until"], deny_t + 300, delta=1)
-        self.assertEqual(d.events("refused")[-1]["rule"], "cooldown")
-        self.assertEqual(len(d.judge_calls()), 1)
+        self.assertNotIn("cooldown_until", self.group(d, "reddit"))
+        r2 = self.unlock(d)                      # asking again right away reaches the judge
+        self.assertEqual(r2["decision"], "grant")
+        self.assertEqual(d.events("refused"), [])
+        calls = d.judge_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("denied Reddit", calls[1]["stdin"])   # the judge sees the earlier deny
 
     def test_ask_then_grant(self):
         d = self.daemon(ASK, GRANT60)
@@ -97,7 +97,6 @@ class GrantDenyAsk(Base):
         self.assertIn("round 3 of at most 3", calls[2]["stdin"])
         v = d.events("verdict")[-1]
         self.assertEqual((v["decision"], v.get("final_round_ask")), ("deny", True))
-        self.assertIsNotNone(self.group(d, "reddit")["cooldown_until"])
 
     def test_unknown_session(self):
         d = self.daemon()
@@ -121,13 +120,14 @@ class HardRules(Base):
         self.assertEqual((r["decision"], r["rule"]), ("refused", "not_unlockable"))
         self.assertNotIn("retry_after", r)
 
-    def test_cooldown_from_state_expires(self):
+    def test_old_state_cooldowns_are_ignored(self):
         d = self.daemon(GRANT60, start=False)
-        d.write_state({"cooldowns": {"reddit": time.time() - 300 + 1.5}})
+        d.write_state({"cooldowns": {"reddit": time.time()},
+                       "appeal_cooldowns": {"p1": time.time()}})
         d.start()
-        self.assertEqual(self.unlock(d)["rule"], "cooldown")
-        time.sleep(1.7)
         self.assertEqual(self.unlock(d)["decision"], "grant")
+        self.assertNotIn("cooldowns", d.state())
+        self.assertNotIn("appeal_cooldowns", d.state())
 
     def test_budget(self):
         d = self.daemon(GRANT60, start=False)
@@ -215,7 +215,8 @@ class Minutes(Base):
         self.unlock(d)
         self.unlock(d, group="youtube")
         r = d.request({"op": "lock", "group": "reddit"})
-        self.assertEqual(r, {"ok": True, "locked": ["reddit"]})
+        self.assertEqual(r, {"ok": True, "locked": ["reddit"], "scroll_stopped": False,
+                             "refunded_min": 0})
         self.assertIn(b"0.0.0.0 reddit.com", d.hosts())
         self.assertEqual(d.events("lock")[-1]["by"], "user")
         self.assertEqual(d.request({"op": "lock", "group": "all"})["locked"], ["youtube"])
@@ -295,7 +296,6 @@ class JudgeInvocation(Base):
             self.assertEqual(r["decision"], "error", step)
             self.assertIn(needle, d.events("judge_error")[-1]["error"])
             self.assertEqual(d.events("judge_error")[-1]["session"], r["session"])
-        self.assertIsNone(self.group(d, "reddit")["cooldown_until"])   # no cooldown
         self.assertEqual(d.request({"op": "status"})["judge_calls_last_hour"], 4)
         self.assertEqual(self.unlock(d)["decision"], "grant")
 

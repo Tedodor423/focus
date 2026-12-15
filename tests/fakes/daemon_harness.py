@@ -31,7 +31,6 @@ reconcile_seconds = {reconcile}
 [limits]
 max_unlock_minutes = 20
 daily_minutes = 40
-deny_cooldown_minutes = 5
 judge_calls_per_hour = {calls}
 max_followups = 2
 

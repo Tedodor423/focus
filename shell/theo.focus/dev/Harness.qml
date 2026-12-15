@@ -182,6 +182,39 @@ Item {
       var n = last(logOf("notify"))
       check("re-lock notification", n && n.indexOf("YouTube is locked again") !== -1 && n.indexOf("Closed 2 windows.") !== -1, JSON.stringify(n))
     } },
+    // Scroll time (§15): one bar entry, one warning, one re-lock for its groups.
+    { name: "scroll time on", scenario: "scroll-active", shot: "bar-scroll", check: function() {
+      var t = svc.view.text
+      check("one scroll time entry", /^\S+ Scroll time \dm$/.test(t) && t.indexOf(Model.GLYPH_UNLOCK) === 0, t)
+      check("tooltip line for the session", /\nScroll time · \d+ min left \(until \d\d:\d\d\) · Reddit, X, LinkedIn\n/.test(svc.view.tooltip), svc.view.tooltip)
+      check("scroll groups not listed one by one", !/(Reddit|X|LinkedIn) unlocked/.test(svc.view.tooltip))
+      check("no relock going from a judge unlock to scroll time", logOf("notify").length === 2, JSON.stringify(logOf("notify").slice(2)))
+      h._notes = logOf("notify").length
+      h._disp = logOf("hyprctl").filter(function(a) { return a[0] === "dispatch" }).length
+    } },
+    { name: "scroll two-minute warning", at: 47, check: function() {
+      var w = logOf("notify").slice(h._notes)
+      check("warns once, 2 min before scroll time ends", w.length === 1
+            && eq(w[0].slice(-2), ["Scroll time ends in 2 min", "Reddit, X, LinkedIn lock again. Their web app windows close."]), JSON.stringify(w))
+    } },
+    { name: "scroll over, used up", scenario: "scroll-used", wait: 2500, shot: "bar-scroll-used", check: function() {
+      var d = logOf("hyprctl").filter(function(a) { return a[0] === "dispatch" }).slice(h._disp).map(function(a) { return a[1] })
+      d.sort()
+      check("closed the Reddit, X and LinkedIn web apps", eq(d, [
+        'hl.dsp.window.close({ window = "address:0x55aa04" })',
+        'hl.dsp.window.close({ window = "address:0x55aa06" })',
+        'hl.dsp.window.close({ window = "address:0x55aa07" })']), JSON.stringify(d))
+      var n = logOf("notify").slice(h._notes + 1)
+      check("one re-lock notification for all three", n.length === 1 && n[0].indexOf("Reddit, X, LinkedIn are locked again") !== -1
+            && n[0].indexOf("Closed 3 windows.") !== -1, JSON.stringify(n))
+      check("used-up tooltip", svc.view.text === Model.GLYPH_LOCK && /\nScroll time: 0 of 45 min left today\n/.test(svc.view.tooltip), svc.view.tooltip)
+      h._notes = logOf("notify").length
+    } },
+    { name: "scroll off, time left", scenario: "scroll-off", shot: "bar-scroll-off", check: function() {
+      check("idle tooltip line", /\nScroll time: 30 of 45 min left today\n/.test(svc.view.tooltip), svc.view.tooltip)
+      check("click hint mentions scroll time", /Click: unlock \/ scroll time/.test(svc.view.tooltip))
+      check("nothing notified", logOf("notify").length === h._notes)
+    } },
     { name: "penalty", scenario: "penalty", wait: 400, shot: "overlay-penalty", check: function() {
       check("overlay summoned", h.summons === 1 && svc.overlayOpen && eq(svc.overlayQueue.map(function(p) { return p.id }), ["p1a2b3c4"]))
       check("bar counts the penalty", svc.view.text.indexOf(Model.GLYPH_PENALTY + " 1") !== -1, svc.view.text)
@@ -269,11 +302,12 @@ Item {
       for (var k = 0; k < f.length; k++) if (eq(f[k], ["lock", "all"])) i = k
       check("ran focus lock all, then polled", i !== -1 && i < f.length - 1 && eq(f[i + 1], ["status", "--json"]), JSON.stringify(f.slice(-3)))
     } },
-    { name: "click actions", refresh: false, wait: 500, before: function() { svc.openUnlock(); svc.appealLatest(); svc.openWatch() }, check: function() {
+    { name: "click actions", refresh: false, wait: 500, before: function() { svc.openUnlock(); svc.appealLatest(); svc.openWatch(); svc.openScroll() }, check: function() {
       // execDetached runs them in parallel, so the log order varies.
-      var t = logOf("terminal").slice(-3).map(function(a) { return JSON.stringify(a) }).sort()
-      var want = [[svc.focusBin, "appeal", "--pause"], [svc.focusBin, "unlock", "--pause"], [svc.focusBin, "watch"]].map(function(a) { return JSON.stringify(a) })
-      check("unlock / appeal / watch terminals", eq(t, want), JSON.stringify(t))
+      var t = logOf("terminal").slice(-4).map(function(a) { return JSON.stringify(a) }).sort()
+      var want = [[svc.focusBin, "appeal", "--pause"], [svc.focusBin, "scroll", "--pause"], [svc.focusBin, "unlock", "--pause"],
+                  [svc.focusBin, "watch"]].map(function(a) { return JSON.stringify(a) }).sort()
+      check("unlock / appeal / watch / scroll terminals", eq(t, want), JSON.stringify(t))
     } },
     { name: "overlay compiles", refresh: false, wait: 100, check: function() {
       var c = Qt.createComponent(Qt.resolvedUrl("../Overlay.qml"), Component.PreferSynchronous)
@@ -288,6 +322,7 @@ Item {
 
   property string _bin: ""
   property int _notes: 0
+  property int _disp: 0
 
   function setScenario(name, then) {
     Quickshell.execDetached([h.dir + "/bin/focus", "--dev-set", name])

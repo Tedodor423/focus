@@ -31,7 +31,7 @@
 #   whole title       "Twitch", "(2) Twitch - Vivaldi"   (an optional "(N) "
 #                     notification count, an optional browser-name suffix)
 #   last segment      "<story> | Hacker News - Vivaldi", "<video> - YouTube"
-#   first segment     "TikTok - Make Your Day", "Prime Video: <show>", unless a
+#   first segment     "Imgur: <post>", "Prime Video: <show>", unless a
 #                     later segment is Wikipedia / Google Search / GitHub / ...
 # so "user/agar.io-clone · GitHub" or "Facebook - Wikipedia" don't count.
 # The lookarounds keep the match itself to the site name, which focus-watch
@@ -45,9 +45,20 @@ reconcile_seconds = 30
 [limits]
 max_unlock_minutes = 20    # cap per grant
 daily_minutes = 40         # default per-group budget per day
-deny_cooldown_minutes = 5  # after a deny, that group can't be asked for again for 5 min
 judge_calls_per_hour = 8   # all groups and appeals together
 max_followups = 3          # the judge may ask up to 3 follow-up questions
+
+# Scroll time (ARCHITECTURE.md section 15): a daily allowance with NO judge, shared by
+# these groups and spent in chunks of your choice (`focus scroll [MIN]`, or "s" in the
+# Super+Alt+U unlock menu). All of them open together and lock again when the time is
+# up; ending early (`focus scroll stop`, "Lock all now") gives the unused minutes back.
+# Separate from the judge unlocks below: it doesn't use their daily budgets.
+# Added 2026-11-26 at Theo's request (public profile on Reddit, X, LinkedIn); 45 min to
+# start, to be lowered step by step. 0 turns it off.
+[scroll]
+label = "Scroll time"
+daily_minutes = 45
+groups = ["reddit", "x", "linkedin"]
 
 [judge]
 command = ["/home/theo/.local/share/mise/command-wrappers/bin/claude"]   # full path of your claude CLI (`command -v claude`)
@@ -192,6 +203,25 @@ title_patterns = [
   '(?<= / )(?:X|Twitter)(?=(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # "Home / X", "(2) Name on X: … / X - Vivaldi" (case-sensitive)
 ]
 
+[groups.tiktok]
+label = "TikTok"
+enabled = true
+unlockable = true          # through the judge, default limits. Added 2026-11-26 at Theo's request
+hosts = [
+  "tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+  "webcast.tiktok.com",
+]
+lists = []
+url_block = ["tiktok.com"]   # the browser rule also covers every subdomain (web-sg., v16-webapp-prime., ...)
+url_allow = []
+# The CDN/API domains (tiktokcdn*.com, tiktokv.com/.eu) stay reachable: with tiktok.com
+# blocked they lead nowhere, and blocking them could break unrelated embeds.
+webapp_classes = ['^chrome-(www\.|m\.)?tiktok\.com__']
+title_patterns = [
+  '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) )|(?<=[-—–|•·] ))(?:TikTok)(?=(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # "<caption> | TikTok", "(2) TikTok - Vivaldi"
+  '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) ))(?:TikTok)(?=(?: [-—–|•·]|:) )(?!.*[-—–|] (?:Wikipedia|Wiktionary|Google Search|Hledat Googlem|Vyhledat Googlem|DuckDuckGo|Bing|GitHub|Stack Overflow)\b)',   # "TikTok - Make Your Day"
+]
+
 [groups.instagram]
 label = "Instagram (feed)"
 enabled = true
@@ -220,8 +250,8 @@ title_patterns = [
 label = "LinkedIn"
 enabled = true
 unlockable = true
-max_minutes = 5            # enough for a short look or to post something; the judge can't grant more
-daily_minutes = 15         # at most three 5-minute unlocks a day
+max_minutes = 20           # raised from 5 on 2026-11-23 at Theo's request; the judge can't grant more
+daily_minutes = 120        # 2 h a day in total (raised from 15 on 2026-11-23 at Theo's request)
 hosts = [
   "linkedin.com", "www.linkedin.com", "m.linkedin.com", "touch.linkedin.com",
   "cz.linkedin.com", "uk.linkedin.com",
@@ -390,8 +420,8 @@ work_title_patterns = [
 # Browser/web-app titles counted as "procrastinating" for sites no group blocks. Approved by Theo 2026-11-10 (all).
 distraction_title_patterns = [
   '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) )|(?<=[-—–|•·] ))(?:Hacker News)(?=(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # "Hacker News", "<story> | Hacker News - Vivaldi"
-  '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) )|(?<=[-—–|•·] ))(?:Netflix|Twitch|Facebook|TikTok|9GAG|Imgur|Tumblr|Pinterest)(?=(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # social/video sites as the title or last segment
-  '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) ))(?:Netflix|Twitch|Facebook|TikTok|9GAG|Imgur|Tumblr|Pinterest)(?=(?: [-—–|•·]|:) )(?!.*[-—–|] (?:Wikipedia|Wiktionary|Google Search|Hledat Googlem|Vyhledat Googlem|DuckDuckGo|Bing|GitHub|Stack Overflow)\b)',   # "TikTok - Make Your Day", "Imgur: …"
+  '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) )|(?<=[-—–|•·] ))(?:Netflix|Twitch|Facebook|9GAG|Imgur|Tumblr|Pinterest)(?=(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # social/video sites as the title or last segment
+  '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) ))(?:Netflix|Twitch|Facebook|9GAG|Imgur|Tumblr|Pinterest)(?=(?: [-—–|•·]|:) )(?!.*[-—–|] (?:Wikipedia|Wiktionary|Google Search|Hledat Googlem|Vyhledat Googlem|DuckDuckGo|Bing|GitHub|Stack Overflow)\b)',   # "TikTok - Make Your Day", "Imgur: …"
   '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) )|(?<=[-—–|•·] ))(?:Prime Video|Disney\+|HBO Max|Crunchyroll|SkyShowtime|Voyo)(?=(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # streaming as the title or last segment
   '(?i)(?:^|(?<=^\(\d\) )|(?<=^\(\d\d\) )|(?<=^\(\d\d\d\) ))(?:Prime Video|Disney\+|HBO Max|Crunchyroll|SkyShowtime|Voyo)(?=(?: [-—–|•·]|:) )(?!.*[-—–|] (?:Wikipedia|Wiktionary|Google Search|Hledat Googlem|Vyhledat Googlem|DuckDuckGo|Bing|GitHub|Stack Overflow)\b)',   # "Prime Video: <show>"
   '(?i)(?<=[-—–|] )(?:iDNES\.cz|Novinky\.cz|Seznam Zprávy|Aktuálně\.cz|iROZHLAS|Deník N)(?=(?: [-—–|] [^-—–|]+)?(?: [-—–] (?:Vivaldi|Chromium|Google Chrome|Brave|(?:Mozilla )?Firefox)\b[^-—–|]*)?$)',   # Czech news as the last segment (+ one tagline)

@@ -33,8 +33,10 @@ All of it is in [`etc/config.example.toml`](etc/config.example.toml), commented.
 | Group | How | Notes |
 |---|---|---|
 | YouTube | browser policy only | YouTube Music, embeds and the sign-in hop stay open |
-| Reddit | `/etc/hosts` + policy | |
-| X | `/etc/hosts` + policy | also the xcancel/nitter mirrors |
+| Reddit | `/etc/hosts` + policy | scroll time |
+| X | `/etc/hosts` + policy | also the xcancel/nitter mirrors; scroll time |
+| TikTok | `/etc/hosts` + policy | |
+| LinkedIn | `/etc/hosts` + policy | 20 min per judge unlock, 2 h a day; scroll time |
 | Instagram (feed) | browser policy only | `instagram.com/direct` (DMs) and login stay open |
 | Online games | `/etc/hosts` + policy | portals, .io games, chess, GeoGuessr, NYT games |
 | Minecraft (online) | `/etc/hosts` + policy | **off** unless enabled |
@@ -50,7 +52,7 @@ Tailscale, GitHub, package mirrors, ...). The judge's instructions are
 | Piece | Runs as | What it does |
 |---|---|---|
 | `focusd` (`focusd.service`) | root | owns the `/etc/hosts` block and `focus.json` browser policies, budgets, the judge, penalties; socket `/run/focusd/focusd.sock` |
-| `focus` | theo | CLI: `status`, `unlock`, `lock`, `log`, `groups`, `appeal`, `watch` |
+| `focus` | theo | CLI: `status`, `unlock`, `scroll`, `lock`, `log`, `groups`, `appeal`, `watch` |
 | `focus-dnslog` (`focus-dnslog.service`) | root | `resolvectl monitor` → `/var/log/focus/dns/YYYY-MM-DD.jsonl`; logs only, kept 30 days |
 | `focus-watch` (`focus-watch.service`, user unit) | theo | the screen monitor (`[watch]` in the config; starts in `observe` mode); `--restore` undoes its window actions |
 | `theo.focus` bar plugin | theo | lock glyph / countdown, warnings, penalty overlay, **Super+Alt+U** = unlock |
@@ -111,17 +113,26 @@ and focus-watch pick up the new file on their own.
 focus                                   # what's locked, active unlocks, budget used
 focus unlock                            # pick a group, then explain yourself to the judge
 focus unlock youtube -m 15 "the 12-min Seurat tutorial my supervisor sent"
-focus lock                              # re-lock everything now
+focus scroll 15                         # 15 min of scroll time: Reddit, X, LinkedIn, no judge
+focus scroll stop                       # end it early; the unused minutes come back
+focus lock                              # re-lock everything now (also ends scroll time)
 focus appeal                            # "that was work": appeal the latest monitor penalty
 focus log --today
 focus watch                             # monitor mode, last check, flags, penalties
 ```
 
-`unlock` and `appeal` take `--pause` (wait for Enter before exiting); the
+`unlock`, `scroll` and `appeal` take `--pause` (wait for Enter before exiting); the
 floating terminal from **Super+Alt+U** and the overlay's *Appeal* button use it.
 
+**Scroll time** (config `[scroll]`): 45 min a day for Reddit, X and LinkedIn together,
+with no judge. Take it in chunks: `focus scroll [MIN]`, or `s` in the **Super+Alt+U**
+menu. All three open at once and lock again when the chunk runs out (web apps close,
+open tabs re-lock). Ending early (`focus scroll stop`, *Lock all now*) refunds the
+whole unused minutes. It's separate from the judge unlocks and their budgets; the
+judge sees how much scroll time is left and sends plain browsing there.
+
 Limits (config `[limits]`): at most 20 min per grant, 40 min per group per day
-(games: 30), 5 min cooldown after a deny, 8 judge calls per hour, 3 follow-up
+(games: 30), 8 judge calls per hour, 3 follow-up
 questions. The day starts at 04:00.
 
 ### Screen monitor modes

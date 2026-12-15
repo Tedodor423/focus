@@ -43,7 +43,7 @@ def tearDownModule():
 def group(gid, label, **kw):
     g = {"id": gid, "label": label, "enabled": True, "unlockable": True, "locked": True,
          "unlocked_until": None, "used_today_min": 0, "daily_minutes": 40, "max_minutes": 20,
-         "cooldown_until": None, "webapp_classes": [], "hosts_count": 0,
+         "webapp_classes": [], "hosts_count": 0,
          "url_block": [gid + ".com"], "url_allow": [], "title_patterns": []}
     g.update(kw)
     return g
@@ -59,7 +59,7 @@ def make_status(**kw):
                   url_block=["youtube.com", "youtu.be"],
                   url_allow=["music.youtube.com", "youtube.com/embed"]),
             group("reddit", "Reddit", locked=False, unlocked_until=NOW + 751, used_today_min=20),
-            group("x", "X", cooldown_until=NOW + 300),
+            group("x", "X", used_today_min=40),
             group("porn", "Porn", unlockable=False, hosts_count=71234, url_block=[]),
             group("news", "News", enabled=False),
         ],
@@ -303,7 +303,8 @@ class TestUnreachable(CliTestCase):
 
     def test_human_commands_exit_3(self):
         for argv in (["status"], ["unlock", "youtube", "need", "it"], ["lock"], ["log"],
-                     ["groups"], ["appeal", "it was work"], ["watch"]):
+                     ["groups"], ["appeal", "it was work"], ["watch"], ["scroll", "15"],
+                     ["scroll", "stop"]):
             code, out, err = self.run_cli(*argv)
             self.assertEqual(code, 3, argv)
             self.assertIn("can't reach focusd", err)
@@ -387,14 +388,12 @@ class TestUnlock(CliTestCase):
         self.assertIn("Reddit extended by 15 min (until 18:00).", out)
 
     def test_deny(self):
-        st_after = make_status()
-        st_after["groups"][0]["cooldown_until"] = NOW + 300
-        self.daemon.routes["status"] = [make_status(), st_after]
         self.daemon.routes["unlock"] = DENY
         code, out, _ = self.run_cli("unlock", "youtube", "just bored")
         self.assertEqual(code, 1)
         self.assertIn("Judge: Watch it tonight.", out)
-        self.assertIn("Denied. You can ask again at 17:38.", out)
+        self.assertIn("Denied.", out)
+        self.assertNotIn("ask again", out)
 
     def test_ask_loop(self):
         self.daemon.routes["unlock"] = ASK
@@ -461,8 +460,8 @@ class TestUnlock(CliTestCase):
         menu = out.split("Unlock which group?")[1].split("Why do you need")[0]
         self.assertIn("1) YouTube ", menu)
         self.assertIn("2) Reddit (unlocked, 13 min left — extend)", menu)
-        self.assertNotIn("3)", menu)             # X is in cooldown: listed, not numbered
-        self.assertRegex(menu, r"\n {5}X +cooldown until 17:38")
+        self.assertNotIn("3)", menu)             # X has no time left: listed, not numbered
+        self.assertRegex(menu, r"\n {5}X +no time left today")
         for hidden in ("Porn", "News"):          # not unlockable / disabled
             self.assertNotIn(hidden, menu)
         self.assertIn("(type a number from the list", out)
@@ -504,12 +503,6 @@ class TestUnlock(CliTestCase):
         code, _, err = self.run_cli("unlock", "youtube")
         self.assertEqual(code, 2)
         self.assertEqual(self.daemon.requests, [])
-
-    def test_precheck_cooldown(self):
-        code, out, _ = self.run_cli("unlock", "x", "need it")
-        self.assertEqual(code, 1)
-        self.assertIn("X was denied recently. You can ask again at 17:38.", out)
-        self.assertNotIn("unlock", self.daemon.ops())
 
     def test_precheck_not_unlockable_and_disabled(self):
         code, out, _ = self.run_cli("unlock", "porn", "please")
@@ -628,12 +621,12 @@ class TestAppeal(CliTestCase):
         self.assertEqual(code, 1)
         self.assertIn("No active penalty pdeadbeef.", out)
 
-    def test_refused_cooldown(self):
-        self.daemon.routes["appeal"] = {"ok": True, "decision": "refused", "rule": "cooldown",
+    def test_refused_rate_limit(self):
+        self.daemon.routes["appeal"] = {"ok": True, "decision": "refused", "rule": "rate_limit",
                                         "message": "", "retry_after": NOW + 120}
         code, out, _ = self.run_cli("appeal", "it was work")
         self.assertEqual(code, 1)
-        self.assertIn("This appeal was denied recently. You can ask again at 17:35.", out)
+        self.assertIn("Too many judge calls in the last hour.", out)
 
     def test_unknown_penalty_error(self):
         self.daemon.routes["appeal"] = {"ok": False, "error": "unknown_penalty", "message": ""}
@@ -761,7 +754,7 @@ class TestGroups(CliTestCase):
         self.assertTrue(lines[0].startswith("youtube  YouTube  locked"))
         self.assertIn("15/40 min today · max 20 · youtube.com, youtu.be", lines[0])
         self.assertIn("unlocked  12:31 left", lines[1])
-        self.assertIn("cooldown until 17:38", lines[2])
+        self.assertIn("40/40 min today", lines[2])
         self.assertIn("never unlockable · 71234 hosts", lines[3])
         self.assertIn("off", lines[4])
 
@@ -1041,12 +1034,12 @@ class TestLearned(CliTestCase):
         self.assertIn("focus learned remove example.com", err)
         self.assertNotIn("reply", self.daemon.ops())
 
-    def test_remove_refused_cooldown(self):
+    def test_remove_refused_rate_limit(self):
         self.daemon.routes["learn_remove"] = {"ok": True, "decision": "refused", "message": "",
-                                              "rule": "cooldown", "retry_after": NOW + 120}
+                                              "rule": "rate_limit", "retry_after": NOW + 120}
         code, out, _ = self.run_cli("learned", "remove", "example.com", "it was work")
         self.assertEqual(code, 1)
-        self.assertIn("Removing example.com was denied recently. You can ask again at 17:35.", out)
+        self.assertIn("Too many judge calls in the last hour.", out)
 
     def test_remove_judge_error(self):
         self.daemon.routes["learn_remove"] = {"ok": True, "decision": "error",
@@ -1178,7 +1171,7 @@ class TestManyLearnedGroups(CliTestCase):
         st["groups"][-1]["used_today_min"] = 10
         st["groups"][-2]["used_today_min"] = 5
         self.daemon.routes["status"] = st
-        self.assertIn("Today     YouTube 15/40 min · Reddit 20/40 min · +2 learned (15 min)",
+        self.assertIn("Today     YouTube 15/40 min · Reddit 20/40 min · X 40/40 min · +2 learned (15 min)",
                       self.run_cli()[1])
 
     def test_unlocked_learned_site_still_named(self):
@@ -1258,7 +1251,7 @@ class TestLearnEvents(CliTestCase):
              "reason": "thesis"},
             {"t": NOW, "type": "learn_remove", "domain": "lobste.rs", "by": "judge"},
             {"t": NOW, "type": "learn_error", "error": "judge timed out"},
-            {"t": NOW, "type": "refused", "domain": "lobste.rs", "rule": "cooldown"},
+            {"t": NOW, "type": "refused", "domain": "lobste.rs", "rule": "budget"},
             {"t": NOW, "type": "refused", "penalty": "p1a2b3c4", "rule": "rate_limit"},
         ]}
         code, out, err = self.run_cli("log")
@@ -1269,8 +1262,451 @@ class TestLearnEvents(CliTestCase):
         self.assertIn('  17:33  asked to unblock lobste.rs: "thesis"', lines)
         self.assertIn("  17:33  lobste.rs no longer blocked (removed by the judge)", lines)
         self.assertIn("  17:33  site review failed: judge timed out", lines)
-        self.assertIn("  17:33  lobste.rs refused (cooldown)", lines)
+        self.assertIn("  17:33  lobste.rs refused (budget)", lines)
         self.assertIn("  17:33  p1a2b3c4 refused (rate_limit)", lines)
+
+
+SCROLL_UNTIL = NOW + 690          # 11:30 left: "12 min left", 11 back, until 17:44
+
+
+def with_scroll(st=None, active=False, used=15, daily=45, open_ids=("reddit", "x", "linkedin"),
+                enabled=True):
+    """A status from a daemon with scroll time (§15): Reddit, X and LinkedIn."""
+    st = st if st is not None else make_status()
+    st["groups"].append(group("linkedin", "LinkedIn", daily_minutes=10, max_minutes=5))
+    members = [{"id": "reddit", "label": "Reddit"}, {"id": "x", "label": "X"},
+               {"id": "linkedin", "label": "LinkedIn"}]
+    scroll = {"enabled": enabled, "label": "Scroll time", "daily_minutes": daily,
+              "used_today_min": used, "left_today_min": max(0, daily - used),
+              "groups": members if enabled else [], "active": None}
+    if active:
+        scroll["active"] = {"since": NOW - 210, "until": SCROLL_UNTIL, "minutes": 15,
+                            "groups": list(open_ids)}
+        for g in st["groups"]:
+            if g["id"] in open_ids:
+                g.update(scroll=True, locked=False,
+                         unlocked_until=max(g["unlocked_until"] or 0, SCROLL_UNTIL))
+    st["scroll"] = scroll
+    return st
+
+
+SCROLL_GRANT = {"ok": True, "granted_minutes": 15, "requested_minutes": 15, "until": NOW + 900,
+                "extended": False, "groups": ["reddit", "x", "linkedin"],
+                "used_today_min": 30, "left_today_min": 15}
+SCROLL_EXTEND = dict(SCROLL_GRANT, granted_minutes=10, requested_minutes=10,
+                     until=SCROLL_UNTIL + 600, extended=True, used_today_min=25, left_today_min=20)
+SCROLL_STOPPED = {"ok": True, "stopped": True, "refunded_min": 11,
+                  "locked": ["reddit", "x", "linkedin"], "left_today_min": 41}
+SCROLL_NOT_ON = {"ok": True, "stopped": False, "refunded_min": 0, "locked": [],
+                 "left_today_min": 30}
+
+
+class TestScroll(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        self.daemon.routes["status"] = with_scroll()
+
+    def test_with_minutes(self):
+        self.daemon.routes["scroll"] = SCROLL_GRANT
+        code, out, err = self.run_cli("scroll", "15")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.daemon.last("scroll"), {"op": "scroll", "minutes": 15})
+        self.assertEqual(out.strip(), "Scroll time on for 15 min (until 17:48): "
+                                      "Reddit, X, LinkedIn. 15 min left today.")
+        self.assertNotIn("unlock", self.daemon.ops())
+        self.assertNotIn("judge", out)
+
+    def test_extended(self):
+        self.daemon.routes["scroll"] = SCROLL_EXTEND
+        code, out, _ = self.run_cli("scroll", "10")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "Scroll time extended by 10 min (until 17:54). "
+                                      "20 min left today.")
+
+    def test_clamped_grant(self):
+        self.daemon.routes["scroll"] = dict(SCROLL_GRANT, granted_minutes=20, requested_minutes=30,
+                                            until=NOW + 1200, left_today_min=0)
+        code, out, _ = self.run_cli("scroll", "30")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.daemon.last("scroll")["minutes"], 30)
+        self.assertEqual(out.splitlines(), [
+            "You asked for 30 min; only 20 were left today.",
+            "Scroll time on for 20 min (until 17:53): Reddit, X, LinkedIn. None left today."])
+
+    def test_budget_error(self):
+        self.daemon.routes["scroll"] = {"ok": False, "error": "budget",
+                                        "message": "No scroll time left today (45 of 45 min used).",
+                                        "retry_after": DAY_START + 86400}
+        code, out, err = self.run_cli("scroll", "15")
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(out.strip(), "No scroll time left today (45 of 45 min used). "
+                                      "It resets at 04:00.")
+
+    def test_not_enabled(self):
+        self.daemon.routes["scroll"] = {"ok": False, "error": "not_enabled", "message": "off"}
+        code, out, err = self.run_cli("scroll", "15")
+        self.assertEqual((code, err), (1, ""))
+        self.assertEqual(out.strip(),
+                         "Scroll time isn't set up ([scroll] in /etc/focus/config.toml).")
+
+    def test_other_error(self):
+        self.daemon.routes["scroll"] = {"ok": False, "error": "internal", "message": "boom"}
+        code, _, err = self.run_cli("scroll", "15")
+        self.assertEqual(code, 1)
+        self.assertIn("internal error: boom", err)
+
+    def test_bad_minutes_are_usage_errors(self):
+        for argv in (["scroll", "0"], ["scroll", "-5"], ["scroll", "ten"], ["scroll", "1441"],
+                     ["scroll", "1.5"], ["scroll", "15", "20"], ["scroll", "--bogus"]):
+            self.assertEqual(self.run_cli(*argv)[0], 2, argv)
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_prompt_reasks_on_junk(self):
+        self.daemon.routes["scroll"] = SCROLL_GRANT
+        code, out, err = self.run_cli("scroll", stdin="lots\n31\n0\n\n15\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.daemon.ops(), ["status", "scroll"])
+        self.assertEqual(self.daemon.last("scroll"), {"op": "scroll", "minutes": 15})
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Scroll time · Reddit, X, LinkedIn · 30 of 45 min left today "
+                                   "· no judge")
+        self.assertEqual(lines[1], "How many minutes? (1–30)")
+        self.assertEqual(out.count("(a whole number from 1 to 30; Ctrl-C to cancel)"), 4)
+        self.assertIn("Scroll time on for 15 min (until 17:48)", out)
+
+    def test_prompt_needs_tty(self):
+        code, _, err = self.run_cli("scroll")
+        self.assertEqual(code, 2)
+        self.assertIn("not a terminal", err)
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_prompt_used_up(self):
+        self.daemon.routes["status"] = with_scroll(used=45)
+        code, out, _ = self.run_cli("scroll", tty_in=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip(), "No scroll time left today (45 of 45 min used). "
+                                      "It resets at 04:00.")
+        self.assertEqual(self.daemon.ops(), ["status"])
+
+    def test_prompt_not_enabled(self):
+        self.daemon.routes["status"] = with_scroll(enabled=False)
+        code, out, _ = self.run_cli("scroll", tty_in=True)
+        self.assertEqual(code, 1)
+        self.assertIn("Scroll time isn't set up", out)
+        self.assertEqual(self.daemon.ops(), ["status"])
+
+    def test_prompt_while_active_adds(self):
+        self.daemon.routes["status"] = with_scroll(active=True)
+        self.daemon.routes["scroll"] = SCROLL_EXTEND
+        code, out, err = self.run_cli("scroll", stdin="31\n10\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Scroll time is on: 12 min left (until 17:44).")
+        self.assertEqual(lines[1], "Add how many minutes? (1–30, 0 = stop now and get 11 back)")
+        self.assertIn("(a whole number from 1 to 30, or 0 to stop; Ctrl-C to cancel)", out)
+        self.assertEqual(self.daemon.last("scroll")["minutes"], 10)
+        self.assertIn("Scroll time extended by 10 min (until 17:54). 20 min left today.", out)
+
+    def test_prompt_while_active_zero_stops(self):
+        self.daemon.routes["status"] = with_scroll(active=True)
+        self.daemon.routes["scroll_stop"] = SCROLL_STOPPED
+        code, out, err = self.run_cli("scroll", stdin="x\n0\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.daemon.ops(), ["status", "scroll_stop"])
+        self.assertEqual(self.daemon.last("scroll_stop"), {"op": "scroll_stop"})
+        self.assertTrue(out.splitlines()[-1].endswith(
+            "> Scroll time ended; 11 min back (41 min left today)."))
+
+    def test_prompt_while_active_nothing_left_to_add(self):
+        self.daemon.routes["status"] = with_scroll(active=True, used=45)
+        self.daemon.routes["scroll_stop"] = dict(SCROLL_STOPPED, left_today_min=11)
+        code, out, _ = self.run_cli("scroll", stdin="5\n0\n", tty_in=True)
+        self.assertEqual(code, 0)
+        self.assertIn("Add how many minutes? (none left to add today; "
+                      "0 = stop now and get 11 back)", out)
+        self.assertIn("(0 stops it; Ctrl-C keeps it on)", out)
+        self.assertEqual(self.daemon.ops(), ["status", "scroll_stop"])
+
+    def test_refund_is_clamped_to_session_minutes(self):
+        st = with_scroll(active=True)
+        st["scroll"]["active"]["minutes"] = 5
+        self.daemon.routes["status"] = st
+        _, out, _ = self.run_cli("scroll", stdin="", tty_in=True)
+        self.assertIn("0 = stop now and get 5 back)", out)
+
+    def test_prompt_eof(self):
+        code, out, _ = self.run_cli("scroll", stdin="", tty_in=True)
+        self.assertEqual(code, 1)
+        self.assertIn("Cancelled.", out)
+        self.assertNotIn("scroll", self.daemon.ops())
+
+    def test_stop(self):
+        self.daemon.routes["scroll_stop"] = SCROLL_STOPPED
+        code, out, _ = self.run_cli("scroll", "stop")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.daemon.last("scroll_stop"), {"op": "scroll_stop"})
+        self.assertEqual(out.strip(), "Scroll time ended; 11 min back (41 min left today).")
+        self.daemon.routes["scroll_stop"] = SCROLL_NOT_ON
+        code, out, _ = self.run_cli("scroll", "STOP")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "Scroll time isn't on.")
+        self.assertNotIn("scroll", self.daemon.ops())
+
+    def test_pause(self):
+        self.daemon.routes["scroll"] = SCROLL_GRANT
+        self.daemon.routes["scroll_stop"] = SCROLL_STOPPED
+        for argv in (["scroll", "--pause", "15"], ["scroll", "stop", "--pause"]):
+            stdin = FakeIn("\n", tty=True)
+            code, out, _ = self.run_cli(*argv, stdin_obj=stdin)
+            self.assertEqual(code, 0, argv)
+            self.assertTrue(out.rstrip().endswith("Press Enter to close."), argv)
+            self.assertEqual(stdin.read(), "")
+
+
+class TestScrollOldDaemon(CliTestCase):
+    """make_status() has no `scroll`, and the fake answers unknown_op to new ops."""
+
+    def test_scroll_ops_unknown(self):
+        for argv in (["scroll", "15"], ["scroll", "stop"]):
+            code, out, err = self.run_cli(*argv)
+            self.assertEqual(code, 1, argv)
+            self.assertEqual(out, "")
+            self.assertIn("focusd is too old for scroll time; reinstall.", err)
+
+    def test_prompt(self):
+        code, _, err = self.run_cli("scroll", tty_in=True)
+        self.assertEqual(code, 1)
+        self.assertIn("too old for scroll time", err)
+        self.assertEqual(self.daemon.ops(), ["status"])
+
+    def test_no_scroll_anywhere(self):
+        self.assertNotIn("Scroll", self.run_cli()[1])
+        self.assertNotIn("Scroll", self.run_cli("groups")[1])
+        _, out, _ = self.run_cli("unlock", stdin="s\n", tty_in=True)
+        self.assertNotIn("s)", out)
+        self.assertNotIn("Scroll", out)
+        self.assertIn("(type a number from the list; Ctrl-C to cancel)", out)
+
+
+class TestScrollPicker(CliTestCase):
+    def menu(self, out, end):
+        return out.split("Unlock which group?")[1].split(end)[0]
+
+    def test_entry_and_choose_it(self):
+        self.daemon.routes["status"] = with_scroll()
+        self.daemon.routes["scroll"] = SCROLL_GRANT
+        code, out, err = self.run_cli("unlock", stdin="s\n15\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        menu = self.menu(out, "Scroll time ·")
+        lines = menu.splitlines()
+        self.assertEqual(lines[-2], "  s) " + "Scroll time".ljust(26) +
+                         "  30 of 45 min left · Reddit, X, LinkedIn")   # "no judge" didn't fit
+        self.assertEqual(lines[-1], "> ")
+        self.assertIn("3) LinkedIn ", menu)
+        self.assertIn("How many minutes? (1–30)", out)
+        self.assertEqual(self.daemon.ops(), ["status", "status", "scroll"])
+        self.assertEqual(self.daemon.last("scroll")["minutes"], 15)
+        self.assertNotIn("Why do you need", out)
+        self.assertIn("Scroll time on for 15 min", out)
+
+    def test_entry_full_text_on_wide_terminal(self):
+        self.daemon.routes["status"] = with_scroll()
+        _, out, _ = self.run_cli("unlock", stdin="", tty_in=True, env={"COLUMNS": "100"})
+        self.assertRegex(out, r"\n  s\) Scroll time +30 of 45 min left · Reddit, X, LinkedIn "
+                              r"· no judge\n")
+
+    def test_entry_while_active_and_stop(self):
+        self.daemon.routes["status"] = with_scroll(active=True)
+        self.daemon.routes["scroll_stop"] = SCROLL_STOPPED
+        code, out, err = self.run_cli("unlock", stdin="scroll\n0\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        menu = self.menu(out, "Scroll time is on")
+        self.assertRegex(menu, r"\n  s\) Scroll time +on, 12 min left — add more or stop\n")
+        self.assertIn("2) Reddit (unlocked, 13 min left — extend)", menu)   # judge unlock too
+        self.assertIn("3) LinkedIn (in scroll time)", menu)
+        self.assertRegex(menu, r"\n {5}X \(in scroll time\) +no time left today")
+        self.assertEqual(self.daemon.ops(), ["status", "status", "scroll_stop"])
+        self.assertIn("Scroll time ended; 11 min back", out)
+
+    def test_entry_used_up_is_not_selectable(self):
+        self.daemon.routes["status"] = with_scroll(used=45)
+        self.daemon.routes["unlock"] = GRANT
+        code, out, err = self.run_cli("unlock", stdin="s\n1\nlecture 7\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        menu = self.menu(out, "No scroll time left today")
+        self.assertNotIn("s)", menu)
+        self.assertRegex(menu, r"\n {5}Scroll time +none left today\n")
+        self.assertIn("No scroll time left today (45 of 45 min used). "
+                      "It resets at 04:00.", out)
+        self.assertIn("Why do you need YouTube right now?", out)
+        self.assertNotIn("scroll", self.daemon.ops())
+        self.assertEqual(self.daemon.last("unlock")["group"], "youtube")
+
+    def test_only_scroll_time_left(self):
+        st = with_scroll()
+        for g in st["groups"]:
+            g["used_today_min"] = g["daily_minutes"]
+        self.daemon.routes["status"] = st
+        self.daemon.routes["scroll"] = dict(SCROLL_GRANT, granted_minutes=5, requested_minutes=5)
+        code, out, err = self.run_cli("unlock", stdin="1\ns\n5\n", tty_in=True)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Nothing can be unlocked", out)
+        self.assertNotIn("1)", out)
+        self.assertIn("(type a number from the list or s; Ctrl-C to cancel)", out)
+        self.assertEqual(self.daemon.last("scroll")["minutes"], 5)
+
+    def test_nothing_when_scroll_used_too(self):
+        st = with_scroll(used=45)
+        for g in st["groups"]:
+            g["used_today_min"] = g["daily_minutes"]
+        self.daemon.routes["status"] = st
+        code, out, _ = self.run_cli("unlock", tty_in=True)
+        self.assertEqual(code, 1)
+        self.assertIn("No scroll time left today (45 of 45 min used).", out)
+        self.assertIn("Nothing can be unlocked right now.", out)
+
+    def test_minutes_option_skips_the_question(self):
+        self.daemon.routes["status"] = with_scroll()
+        self.daemon.routes["scroll"] = dict(SCROLL_GRANT, granted_minutes=20, requested_minutes=20)
+        code, out, _ = self.run_cli("unlock", "-m", "20", stdin="s\n", tty_in=True)
+        self.assertEqual(code, 0)
+        self.assertNotIn("How many minutes?", out)
+        self.assertEqual(self.daemon.last("scroll")["minutes"], 20)
+
+    def test_pause_through_scroll(self):
+        self.daemon.routes["status"] = with_scroll()
+        self.daemon.routes["scroll"] = SCROLL_GRANT
+        stdin = FakeIn("s\n15\n\n", tty=True)
+        code, out, _ = self.run_cli("unlock", "--pause", stdin_obj=stdin)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.rstrip().endswith("Press Enter to close."))
+        self.assertEqual(stdin.read(), "")
+
+    def test_scroll_only_group_gets_a_judge_unlock_on_top(self):
+        self.daemon.routes["status"] = with_scroll(active=True)
+        self.daemon.routes["unlock"] = GRANT
+        code, out, _ = self.run_cli("unlock", "linkedin", "replying to a recruiter")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.daemon.last("unlock")["group"], "linkedin")
+        self.assertIn("LinkedIn unlocked for 15 min (until 17:48).", out)
+
+
+class TestScrollStatus(CliTestCase):
+    def test_active_row(self):
+        self.daemon.routes["status"] = with_scroll(active=True)
+        code, out, err = self.run_cli()
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Unlocked  Reddit  12:31 left · until 17:45")
+        self.assertEqual(lines[1], "Scroll    on · 11:30 left · until 17:44 · "
+                                   "Reddit, X, LinkedIn · 30 min left today")
+        self.assertEqual(lines[2], "Locked    YouTube, Porn")
+        self.assertEqual(out.count("Scroll"), 1)
+
+    def test_partial_session_names_its_groups(self):
+        self.daemon.routes["status"] = with_scroll(active=True, open_ids=("x",))
+        _, out, _ = self.run_cli()
+        self.assertIn("until 17:44 · X · 30 min left today", out)
+        self.assertIn("Locked    YouTube, Porn, LinkedIn", out)
+
+    def test_inactive_row(self):
+        self.daemon.routes["status"] = with_scroll()
+        _, out, _ = self.run_cli()
+        lines = out.splitlines()
+        self.assertIn("Locked    YouTube, X, Porn, LinkedIn", lines)
+        today = next(i for i, x in enumerate(lines) if x.startswith("Today"))
+        self.assertEqual(lines[today + 1], "Scroll    30 of 45 min left today")
+
+    def test_expired_session_reads_as_off(self):
+        st = with_scroll(active=True)
+        st["scroll"]["active"]["until"] = NOW - 1
+        self.daemon.routes["status"] = st
+        self.assertIn("Scroll    30 of 45 min left today", self.run_cli()[1])
+
+    def test_disabled(self):
+        self.daemon.routes["status"] = with_scroll(enabled=False)
+        self.assertNotIn("Scroll", self.run_cli()[1])
+
+
+class TestScrollLock(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        self.daemon.routes["status"] = with_scroll(active=True)
+
+    def test_lock_all_mentions_scroll(self):
+        self.daemon.routes["lock"] = {"ok": True, "locked": ["reddit", "x", "linkedin"],
+                                      "scroll_stopped": True, "refunded_min": 11}
+        code, out, _ = self.run_cli("lock")
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "Locked Reddit, X, LinkedIn. Scroll time stopped; 11 min back.")
+
+    def test_stopped_without_refund(self):
+        self.daemon.routes["lock"] = {"ok": True, "locked": ["linkedin"],
+                                      "scroll_stopped": True, "refunded_min": 0}
+        self.assertEqual(self.run_cli("lock", "linkedin")[1].strip(),
+                         "Locked LinkedIn. Scroll time stopped.")
+
+    def test_one_group_out_of_the_session(self):
+        self.daemon.routes["lock"] = {"ok": True, "locked": ["x"], "scroll_stopped": False,
+                                      "refunded_min": 0}
+        self.assertEqual(self.run_cli("lock", "x")[1].strip(), "Locked X.")
+
+    def test_nothing_changed(self):
+        self.daemon.routes["lock"] = {"ok": True, "locked": [], "scroll_stopped": False,
+                                      "refunded_min": 0}
+        self.assertEqual(self.run_cli("lock")[1].strip(), "Everything was already locked.")
+
+
+class TestScrollLog(CliTestCase):
+    def test_types_and_lines(self):
+        self.daemon.routes["status"] = with_scroll()
+        self.daemon.routes["log"] = {"ok": True, "events": [
+            {"t": NOW - 600, "type": "scroll", "minutes": 15, "requested": 15, "until": NOW + 300,
+             "groups": ["reddit", "x", "linkedin"], "extended": False},
+            {"t": NOW - 300, "type": "scroll", "minutes": 10, "requested": 30, "until": NOW + 900,
+             "groups": ["reddit", "x", "linkedin"], "extended": True},
+            {"t": NOW - 60, "type": "scroll_end", "by": "user", "since": NOW - 600,
+             "minutes": 25, "refund": 11},
+            {"t": NOW, "type": "scroll_end", "by": "expire", "since": NOW, "minutes": 1,
+             "refund": 0},
+            {"t": NOW, "type": "scroll_end", "by": "shutdown", "since": NOW, "minutes": 5,
+             "refund": 3},
+            {"t": NOW, "type": "scroll_end", "by": "config", "since": NOW, "minutes": 5,
+             "refund": 4},
+        ]}
+        code, out, err = self.run_cli("log")
+        self.assertEqual(code, 0, err)
+        types = self.daemon.last("log")["types"]
+        self.assertIn("scroll", types)
+        self.assertIn("scroll_end", types)
+        lines = out.splitlines()
+        self.assertIn("  17:23  scroll time on for 15 min, until 17:38 (Reddit, X, LinkedIn)", lines)
+        self.assertIn("  17:28  scroll time extended by 10 min, until 17:48; asked for 30", lines)
+        self.assertIn("  17:32  scroll time ended (by you), 11 min back", lines)
+        self.assertIn("  17:33  scroll time ended (time up)", lines)
+        self.assertIn("  17:33  scroll time ended (focusd stopping), 3 min back", lines)
+        self.assertIn("  17:33  scroll time ended (config changed), 4 min back", lines)
+
+
+class TestScrollGroups(CliTestCase):
+    def test_active(self):
+        self.daemon.routes["status"] = with_scroll(active=True)
+        code, out, _ = self.run_cli("groups")
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 8)              # 6 groups, a blank line, scroll
+        self.assertEqual(lines[-2], "")
+        self.assertEqual(lines[-1], "Scroll time  on, 11:30 left · Reddit, X, LinkedIn · "
+                                    "15/45 min today · no judge")
+        self.assertRegex(lines[1], r"^reddit +Reddit +unlocked +12:31 left")
+        self.assertRegex(lines[2], r"^x +X +scroll +11:30 left")
+        self.assertRegex(lines[5], r"^linkedin +LinkedIn +scroll +11:30 left")
+
+    def test_inactive(self):
+        self.daemon.routes["status"] = with_scroll()
+        lines = self.run_cli("groups")[1].splitlines()
+        self.assertEqual(lines[-1], "Scroll time  Reddit, X, LinkedIn · 15/45 min today · no judge")
+        self.assertRegex(lines[5], r"^linkedin +LinkedIn +locked ")
 
 
 class TestUsage(CliTestCase):
@@ -1286,6 +1722,7 @@ class TestUsage(CliTestCase):
         code, out, _ = self.run_cli("--help")
         self.assertEqual(code, 0)
         self.assertIn("focus unlock", out)
+        self.assertIn("focus scroll [MIN]", out)
 
 
 if __name__ == "__main__":
