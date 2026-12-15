@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -124,6 +125,16 @@ class UserInstallTests(unittest.TestCase):
     def link(self):
         return os.path.join(self.home, ".config", "omarchy", "plugins", "theo.focus")
 
+    @property
+    def hook(self):
+        return os.path.join(self.home, ".config", "omarchy", "hooks", "post-update.d",
+                            "focus-check.hook")
+
+    def add_hook_source(self):
+        src = os.path.join(self.repo, "shell", "omarchy-post-update.hook")
+        shutil.copy(os.path.join(REPO, "shell", "omarchy-post-update.hook"), src)
+        return src
+
     # ------------------------------------------------------------ install
     def test_install(self):
         r = self.run_script("install-user.sh")
@@ -142,6 +153,46 @@ class UserInstallTests(unittest.TestCase):
             "systemctl --user enable focus-watch.service",
             "systemctl --user restart focus-watch.service",
         ])
+
+    def test_post_update_hook_linked_and_removed(self):
+        r = self.run_script("install-user.sh")               # no hook file in this repo copy
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("omarchy-post-update.hook not found; skipped", r.stdout)
+        self.assertFalse(os.path.lexists(self.hook))
+        src = self.add_hook_source()
+        for want in ("linked", "symlink already in place"):
+            r = self.run_script("install-user.sh")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(want, r.stdout)
+            self.assertEqual(os.readlink(self.hook), src)
+        r = self.run_script("uninstall-user.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.lexists(self.hook))
+
+    def test_own_post_update_hook_is_left_alone(self):
+        self.add_hook_source()
+        os.makedirs(os.path.dirname(self.hook))
+        self.write(self.hook, "#!/bin/bash\n# mine\n")
+        r = self.run_script("install-user.sh")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("is your own file", r.stdout)
+        self.assertEqual(self.run_script("uninstall-user.sh").returncode, 0)
+        self.assertEqual(self.read(self.hook), "#!/bin/bash\n# mine\n")
+
+    def test_post_update_hook_runs_focus_check(self):
+        src = self.add_hook_source()
+        focus = os.path.join(self.fakebin, "focus")
+        self.write(focus, '#!/bin/bash\nprintf \'focus %s\\n\' "$*" >> "$FAKE_LOG"\nexit 1\n')
+        os.chmod(focus, 0o755)
+        env = {"PATH": self.fakebin + os.pathsep + "/usr/bin:/bin", "FAKE_LOG": self.log,
+               "HOME": self.home}
+        r = subprocess.run(["bash", src], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))   # quiet, never fails
+        for _ in range(50):                                   # the check runs in the background
+            if self.calls():
+                break
+            time.sleep(0.1)
+        self.assertEqual(self.calls(), ["focus check"])
 
     def test_install_is_idempotent(self):
         self.assertEqual(self.run_script("install-user.sh").returncode, 0)

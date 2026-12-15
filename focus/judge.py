@@ -62,8 +62,17 @@ TERM_GRACE = 3.0
 NOT_LOGGED_IN = re.compile(r"not logged in|please run /login", re.I)
 
 
+# Where a claude CLI usually lives, root-owned places first; "~" is the judge user's
+# home. Searched by program name when judge.command[0] is a bare name, or a path that
+# no longer exists: system updates move the CLI (mise -> /usr/bin in December 2026).
+SEARCH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin", "~/.local/bin", "~/.claude/local",
+               "~/.local/share/mise/shims", "~/.local/share/mise/command-wrappers/bin",
+               "~/.npm-global/bin", "~/.bun/bin")
+
+
 class JudgeError(Exception):
-    """The judge failed. `kind` is "not_logged_in" for a missing claude login."""
+    """The judge failed. `kind` is "not_logged_in" for a missing claude login and
+    "cannot_start" when the claude program is missing or won't start."""
 
     def __init__(self, message: str, kind: str | None = None):
         super().__init__(message)
@@ -359,16 +368,71 @@ def learn_remove_prompt(*, now, cfg, site, usage, today_events, active_penalties
 
 # ---------------------------------------------------------------- invocation
 
+def _is_program(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def judge_home(cfg, privileged: bool | None = None) -> str | None:
+    """Home of the user the judge runs as; None if that user doesn't exist."""
+    if privileged is None:
+        privileged = paths.privileged()
+    try:
+        return (pwd.getpwnam(cfg.user) if privileged else pwd.getpwuid(os.geteuid())).pw_dir
+    except KeyError:
+        return None
+
+
+def in_home(path: str, home: str | None) -> bool:
+    """Is `path` a file under the judge user's home, so one that user can replace?"""
+    return bool(home) and path.startswith(home.rstrip("/") + "/")
+
+
+def resolve_command(cfg, home: str | None = None, dirs=SEARCH_DIRS):
+    """cfg.judge.command with its program located -> (command, note).
+
+    A configured path that exists is used as it is (note None). A bare name is looked
+    up in `dirs` (note None: that is what a bare name asks for). A configured path that
+    has gone (or is no longer an executable file) is looked up by its file name in
+    `dirs`; note then says what replaced it, so the daemon can log it. Raises
+    JudgeError("cannot_start") when nothing is found.
+    """
+    cmd = list(cfg.judge.command)
+    program = cmd[0]
+    pinned = "/" in program
+    if pinned and _is_program(program):
+        return cmd, None
+    name = os.path.basename(program)
+    if not name:
+        raise JudgeError(f"cannot start judge: judge.command {program!r} names no program",
+                         kind="cannot_start")
+    if home is None:
+        home = judge_home(cfg)
+    gone = "is not an executable file" if os.path.exists(program) else "is gone"
+    for d in dirs:
+        if d.startswith("~"):
+            if not home:
+                continue
+            d = home + d[1:]
+        found = os.path.join(d, name)
+        if found != program and _is_program(found):
+            note = f"judge.command: {program} {gone}, using {found}" if pinned else None
+            return [found, *cmd[1:]], note
+    where = f"{program} {gone} and no" if pinned else "no"
+    raise JudgeError(f"cannot start judge: {where} '{name}' program was found in the usual "
+                     "places (set judge.command in the config)", kind="cannot_start")
+
+
 def build_command(cfg, sys_prompt: str, privileged: bool | None = None,
-                  schema_json: str = SCHEMA_JSON):
+                  schema_json: str = SCHEMA_JSON, command: list | None = None):
     """(argv, Popen keyword args) for the judge process.
 
     As root the judge runs as cfg.user via Popen(user=, group=, extra_groups=):
     no runuser, so no PAM session and the process group stays killable.
+    `command` replaces cfg.judge.command (the result of resolve_command).
     """
     if privileged is None:
         privileged = paths.privileged()
-    cmd = list(cfg.judge.command)
+    cmd = list(command or cfg.judge.command)
     bindir = os.path.dirname(cmd[0])
     path = ":".join(d for d in (bindir, "/usr/local/bin", "/usr/bin", "/bin") if d)
     argv = [*cmd, "-p", "--model", cfg.judge.model, "--tools", "", "--strict-mcp-config",
@@ -449,18 +513,36 @@ def structured_call(cfg, prompt: str, sys_prompt: str, schema: dict, track=None)
     return _structured(_invoke(cfg, prompt, sys_prompt, schema_json, track), cfg.user)
 
 
+SELF_TEST_SYSTEM = ("This is an automated self-test of a site blocker's judge; nobody is "
+                    "asking for anything. Answer with ok = true.")
+SELF_TEST_PROMPT = "Self-test. Answer with ok = true."
+SELF_TEST_SCHEMA = {"type": "object", "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"], "additionalProperties": False}
+
+
+def self_test(cfg, track=None) -> None:
+    """One real claude call on a canned question: program, flags, login, network.
+
+    Returns on success, raises JudgeError otherwise. Decides nothing.
+    """
+    answer = structured_call(cfg, SELF_TEST_PROMPT, SELF_TEST_SYSTEM, SELF_TEST_SCHEMA, track)
+    if answer.get("ok") is not True:
+        raise JudgeError(f"self-test: unexpected answer {json.dumps(answer)[:100]}")
+
+
 def _invoke(cfg, prompt: str, sys_prompt: str, schema_json: str, track=None) -> bytes:
     """Run claude once and return its stdout; raises JudgeError.
 
     `track(proc, started: bool)` lets the daemon kill in-flight judges on shutdown.
     """
-    argv, kwargs = build_command(cfg, sys_prompt, schema_json=schema_json)
+    command, _ = resolve_command(cfg)
+    argv, kwargs = build_command(cfg, sys_prompt, schema_json=schema_json, command=command)
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, cwd=paths.judge_dir(),
                                 start_new_session=True, **kwargs)
     except (OSError, subprocess.SubprocessError) as e:
-        raise JudgeError(f"cannot start judge: {e}") from None
+        raise JudgeError(f"cannot start judge: {e}", kind="cannot_start") from None
     if track:
         track(proc, True)
     try:

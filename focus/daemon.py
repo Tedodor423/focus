@@ -32,6 +32,8 @@ VERDICTS = {"working", "procrastinating", "unclear", "allowed", "idle", "undecid
 OBSERVE_SOURCES = {"title", "vision", "unlock", "idle"}
 PENALTY_SOURCES = {"title", "vision"}
 JUDGE_CALL_EVENTS = {"request", "followup", "appeal", "learn_remove_request"}
+COMMAND_CHECK_SECONDS = 60   # how often to look whether the claude program is still there
+CHECK_MIN_SECONDS = 60       # `check` self-tests closer together reuse the last result
 
 
 class Fail(Exception):
@@ -114,7 +116,12 @@ class Daemon:
         self._counts = {}
         self._cfg_stat = self._policy_stat = None
         self.config_problem = None   # health line while the config is unusable
-        self.judge_problem = None    # health line while claude is not logged in
+        self.judge_problem = None    # health line while claude is not logged in / fails its self-test
+        self.command_problem = None  # health line while the claude program can't be found
+        self._command_note = None    # last "path is gone, using …" note (logged once)
+        self._next_command_check = 0.0
+        self.checking = False        # a `check` self-test is running
+        self.last_check = None       # its last result
         self.policy_problem = None   # health line while judge.md is missing/untrusted
 
     # ------------------------------------------------------------ helpers
@@ -129,7 +136,8 @@ class Daemon:
 
     def health(self):
         return self.writer.health() + [h for h in (self.config_problem, self.policy_problem,
-                                                   self.judge_problem, self.learn.problem) if h]
+                                                   self.command_problem, self.judge_problem,
+                                                   self.learn.problem) if h]
 
     def apply_learned(self):
         """self.cfg = the config + learned groups. Never lets learning break blocking."""
@@ -146,6 +154,28 @@ class Daemon:
     def _check_policy(self):
         """Validate judge.md now (start, reload, mtime change), not only at judge time."""
         self._set_policy_problem(judge.load_policy(paths.p(self.cfg.judge.policy_file))[1])
+
+    def _check_command(self):
+        """Is the judge's claude program still there (start, reload, once a minute)?
+
+        Updates move it. A replacement found by name is used and logged once; none at
+        all is a health line, so it shows in the bar before an unlock is needed. So is
+        a replacement from the user's home in place of a configured path: the config
+        named one program and a user-writable one is now the judge. Caller holds the lock.
+        """
+        note = problem = None
+        try:
+            command, note = judge.resolve_command(self.cfg)
+            if note and judge.in_home(command[0], judge.judge_home(self.cfg)):
+                problem = f"{note} (set judge.command in the config)"
+        except judge.JudgeError as e:
+            problem = "judge: " + str(e).removeprefix("cannot start judge: ")
+        except Exception as e:       # never let this check hurt the daemon
+            traceback.print_exc()
+            problem = f"judge: command check failed: {type(e).__name__}: {e}"
+        if note and note != self._command_note:
+            self.log("config_error", error=note)
+        self._command_note, self.command_problem = note, problem
 
     def _events_group(self):
         try:
@@ -339,6 +369,8 @@ class Daemon:
                 self.config_problem = "config: last reload failed, using previous config"
             self._policy_stat = _stat(paths.p(self.cfg.judge.policy_file))
             self._check_policy()
+            self._check_command()
+            self.last_check = None       # a self-test of the old config says nothing now
             self.reconcile()
 
     # ------------------------------------------------------------ lifecycle
@@ -381,6 +413,7 @@ class Daemon:
         self._cfg_stat = _stat(paths.config_file())
         self._policy_stat = _stat(paths.p(cfg.judge.policy_file))
         self._check_policy()
+        self._check_command()
         self.reconcile()
         self.lists.refresh(cfg, now)
         threading.Thread(target=self.server.serve_forever, name="socket", daemon=True).start()
@@ -425,6 +458,10 @@ class Daemon:
                 if due or policy_stat != self._policy_stat:
                     self._policy_stat = policy_stat
                     self.reconcile()
+                if now >= self._next_command_check:
+                    self._next_command_check = now + COMMAND_CHECK_SECONDS
+                    with self.lock:
+                        self._check_command()
                 self.lists.refresh(self.cfg, now)
             except Exception:
                 traceback.print_exc()
@@ -840,10 +877,15 @@ class Daemon:
                 if kind == "not_logged_in":
                     self.judge_problem = "judge: not logged in"
                     message = error
+                elif kind == "cannot_start":
+                    self._check_command()
+                    message = f"The judge failed ({error[:300]})."
                 else:
                     message = f"The judge failed ({error[:120]}). Try again later."
                 return {"ok": True, "session": sess.id, "decision": "error", "message": message}
             self.judge_problem = None
+            if self.command_problem:
+                self._check_command()
             if sess.kind == "unlock":
                 return self._apply_unlock(sess, verdict, final)
             if sess.kind == "learn_remove":
@@ -913,6 +955,71 @@ class Daemon:
             self._save()
             self.reconcile()
         return resp
+
+    # ---- judge self-test
+
+    def op_check(self, req):
+        """One real judge call on a canned question: does the whole chain still work?
+
+        Grants nothing and takes no rate-limit slot; at most one real call a minute (a
+        repeat gets the last result; a check that never reached claude is not kept, and
+        a config reload forgets the last one). A failure becomes a health line until the
+        judge next answers.
+        """
+        now = time.time()
+        with self.lock:
+            if self.stopping:
+                raise Fail("internal", "focusd is stopping")
+            if self.checking:
+                raise Fail("check_running", "A check is already running.")
+            last = self.last_check
+            if last and 0 <= now - last["t"] < CHECK_MIN_SECONDS:
+                return {"ok": True, "check": {**last, "cached": True}}
+            self.checking = True
+            cfg = self.cfg
+        error = kind = None
+        command = list(cfg.judge.command)
+        started = time.monotonic()
+        released = False
+        try:
+            try:
+                command, _ = judge.resolve_command(cfg)
+                judge.self_test(cfg, self._track)
+            except judge.JudgeError as e:
+                error, kind = str(e), e.kind
+            except Exception as e:  # the judge must never take the daemon down
+                traceback.print_exc()
+                error = f"internal: {type(e).__name__}: {e}"
+            result = {"t": now, "passed": error is None,
+                      "error": error[:300] if error else None,
+                      "command": command[0], "model": cfg.judge.model,
+                      "seconds": round(time.monotonic() - started, 1)}
+            with self.lock:
+                self.checking, released = False, True
+                if self.stopping:
+                    return {"ok": True, "check": {**result, "passed": False,
+                                                  "error": "focusd is stopping"}}
+                # Keep only results of a real call, and only for the config they tested.
+                self.last_check = result if kind != "cannot_start" and cfg is self.cfg else None
+                if error is None:
+                    self.judge_problem = None
+                    if self.command_problem:
+                        self._check_command()
+                else:
+                    self.log("judge_error", error=error[:300], check=True)
+                    if kind == "not_logged_in":
+                        self.judge_problem = "judge: not logged in"
+                    else:
+                        if kind == "cannot_start":
+                            self._check_command()
+                        if kind != "cannot_start" or not self.command_problem:
+                            # the program is there but didn't start, or didn't answer
+                            self.judge_problem = f"judge: self-test failed: {error[:160]}"
+            return {"ok": True, "check": result}
+        finally:
+            if not released:
+                with self.lock:
+                    self.checking = False
 
     # ---- learned sites
 
@@ -1110,7 +1217,8 @@ class Daemon:
 
 
 OPS = {"status", "unlock", "reply", "lock", "log", "observe", "penalize", "appeal",
-       "learn_status", "learn_run", "learn_add", "learn_remove", "scroll", "scroll_stop"}
+       "learn_status", "learn_run", "learn_add", "learn_remove", "scroll", "scroll_stop",
+       "check"}
 
 
 # ---------------------------------------------------------------- socket

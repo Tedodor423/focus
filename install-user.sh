@@ -15,8 +15,11 @@
 #      bindings.lua goes to ~/.local/state/focus/backups/ whenever it changes.
 #   3. the focus-watch user unit (installed by install.sh in /etc/systemd/user):
 #      systemctl --user daemon-reload, enable, restart.
+#   4. ~/.config/omarchy/hooks/post-update.d/focus-check.hook ->
+#      <repo>/shell/omarchy-post-update.hook (symlink): `focus check` after each
+#      Omarchy update, so a judge broken by the update is noticed at once.
 # Uninstall: stop + disable the unit (focus-watch restores hidden/frozen windows on
-# stop), remove the bindings block, omarchy plugin disable, remove the symlink.
+# stop), remove the bindings block, omarchy plugin disable, remove the symlinks.
 # --purge also deletes ~/.local/state/focus (watch.json, backups).
 #
 # --no-session  only touch files (symlink, bindings.lua); run no omarchy/hyprctl/systemctl.
@@ -33,7 +36,7 @@ for arg in "$@"; do
     --uninstall) ACTION=uninstall ;;
     --no-session) SESSION=0 ;;
     --purge) PURGE=1 ;;
-    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "focus install-user: unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -54,6 +57,8 @@ BLOCK_SRC=$PLUGIN_SRC/hypr-bindings.lua
 BINDINGS=$HOME/.config/hypr/bindings.lua
 STATE=${XDG_STATE_HOME:-$HOME/.local/state}/focus
 BACKUPS=$STATE/backups
+HOOK_SRC=$REPO/shell/omarchy-post-update.hook
+HOOK_LINK=$HOME/.config/omarchy/hooks/post-update.d/focus-check.hook
 UNIT=focus-watch.service
 UNIT_FILE=${FOCUS_ROOT:-}/etc/systemd/user/$UNIT
 
@@ -233,6 +238,10 @@ if [ "$ACTION" = uninstall ]; then
     "$OMARCHY_SHELL" shell rescanPlugins >/dev/null 2>&1 || true
   fi
 
+  if [ -L "$HOOK_LINK" ]; then
+    rm -f -- "$HOOK_LINK"; echo "  removed $HOOK_LINK"
+  fi
+
   if [ "$PURGE" -eq 1 ]; then
     rm -rf -- "${STATE:?}"; echo "  removed $STATE"
   fi
@@ -297,6 +306,19 @@ elif [ "$SESSION" -eq 1 ]; then
   fi
 else
   echo "  --no-session: not enabling $UNIT"
+fi
+
+say "judge check after Omarchy updates ($HOOK_LINK)"
+if [ ! -f "$HOOK_SRC" ]; then
+  echo "  $HOOK_SRC not found; skipped"
+elif [ -e "$HOOK_LINK" ] && [ ! -L "$HOOK_LINK" ]; then
+  echo "  $HOOK_LINK is your own file; left as it is"
+elif [ "$(readlink "$HOOK_LINK" 2>/dev/null)" = "$HOOK_SRC" ]; then
+  echo "  symlink already in place"
+else
+  mkdir -p "$(dirname "$HOOK_LINK")"
+  ln -sfn -- "$HOOK_SRC" "$HOOK_LINK"
+  echo "  linked"
 fi
 
 if [ "$FAILED" -eq 0 ]; then

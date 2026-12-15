@@ -68,6 +68,7 @@ usage: focus [command] [options]
   focus learned remove <domain> [reason…]
                                         ask the judge to remove a learned site
   focus learn [--json]                  run a review of watched sites now
+  focus check [--json]                  test the judge with one real call (grants nothing)
 
 unlock, scroll, appeal and learned remove also take --pause (wait for Enter
 before exiting, for floating terminals).
@@ -1629,6 +1630,33 @@ def cmd_learn(args):
     return EXIT_OK
 
 
+def cmd_check(args):
+    """Self-test of the judge: is claude still where focusd looks, logged in, answering?"""
+    req = {"op": "check"}
+    if args.json:
+        resp, raw = request_raw(req)
+        out(raw)
+        check = resp.get("check") if isinstance(resp.get("check"), dict) else {}
+        return EXIT_OK if resp.get("ok") and check.get("passed") is True else EXIT_FAIL
+    with Waiting("Testing the judge…"):
+        resp = request(req)
+    if not resp.get("ok"):
+        raise CliExit(EXIT_FAIL, "focus: " + error_text(resp))
+    check = resp.get("check") if isinstance(resp.get("check"), dict) else {}
+    how = "%s, model %s" % (check.get("command") or "?", check.get("model") or "?")
+    when = ""
+    if check.get("cached") and isinstance(check.get("t"), (int, float)):
+        when = " (checked at %s)" % clock(check["t"])
+    if check.get("passed") is True:
+        took = check.get("seconds")
+        took = ", answered in %s s" % took if isinstance(took, (int, float)) else ""
+        out("Judge OK: %s%s%s." % (how, took, when))
+        return EXIT_OK
+    err("Judge FAILED%s: %s\n  command: %s"
+        % (when, one_line(check.get("error") or "no reason given", 300), how))
+    return EXIT_FAIL
+
+
 # --------------------------------------------------------------------------
 # argument parsing
 
@@ -1680,7 +1708,7 @@ def build_parser(cmd):
         p.add_argument("--pause", action="store_true",
                        help="with remove: wait for Enter before exiting")
         p.add_argument("words", nargs="*", metavar="[add|remove] <domain> […]")
-    elif cmd == "learn":
+    elif cmd in ("learn", "check"):
         p.add_argument("--json", action="store_true", help="print the daemon's JSON")
     return p
 
@@ -1696,6 +1724,7 @@ COMMANDS = {
     "watch": cmd_watch,
     "learned": cmd_learned,
     "learn": cmd_learn,
+    "check": cmd_check,
 }
 
 

@@ -66,7 +66,9 @@ cp etc/config.example.toml etc/config.toml
 cp etc/judge.example.md etc/judge.md
 ```
 
-In `etc/config.toml`, set `user` and the `[judge] command` path, then edit:
+In `etc/config.toml`, set `user` and the `[judge] command` path (`command -v claude`;
+if an update later moves the CLI, focusd looks for it by name in the usual places and
+warns in the bar when it can't find it), then edit:
 
 - `[safety] never_block`: replace `nextcloud.example.com` with your own file-sync
   server and add your university or employer (sign-in, VPN, library);
@@ -119,7 +121,12 @@ focus lock                              # re-lock everything now (also ends scro
 focus appeal                            # "that was work": appeal the latest monitor penalty
 focus log --today
 focus watch                             # monitor mode, last check, flags, penalties
+focus check                             # test the judge with one real call (grants nothing)
 ```
+
+`focus check` also runs by itself after every Omarchy update (a hook that
+`install-user.sh` links into `~/.config/omarchy/hooks/post-update.d/`), so a judge
+broken by an update shows up as a bar warning straight away, not at the next unlock.
 
 `unlock`, `scroll` and `appeal` take `--pause` (wait for Enter before exiting); the
 floating terminal from **Super+Alt+U** and the overlay's *Appeal* button use it.

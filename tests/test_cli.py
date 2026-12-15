@@ -1127,6 +1127,59 @@ class TestLearnRun(CliTestCase):
         self.assertIn("review keeps running", err)
 
 
+class TestCheck(CliTestCase):
+    PASS = {"ok": True, "check": {"t": NOW, "passed": True, "error": None,
+                                  "command": "/usr/bin/claude", "model": "sonnet", "seconds": 6.2}}
+
+    def test_pass(self):
+        self.daemon.routes["check"] = self.PASS
+        code, out, err = self.run_cli("check")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.daemon.requests, [{"op": "check"}])
+        self.assertEqual(out.splitlines(), ["Testing the judge…",
+                         "Judge OK: /usr/bin/claude, model sonnet, answered in 6.2 s."])
+
+    def test_cached_result_says_when(self):
+        resp = copy.deepcopy(self.PASS)
+        resp["check"].update(cached=True, t=NOW - 30)
+        self.daemon.routes["check"] = resp
+        out = self.run_cli("check")[1]
+        self.assertRegex(out, r"Judge OK: .* \(checked at \d\d:\d\d\)\.")
+
+    def test_fail(self):
+        resp = copy.deepcopy(self.PASS)
+        resp["check"].update(passed=False, error="judge exited with 1: boom")
+        self.daemon.routes["check"] = resp
+        code, out, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("Judge FAILED: judge exited with 1: boom", err)
+        self.assertIn("command: /usr/bin/claude, model sonnet", err)
+        self.assertNotIn("Judge OK", out)
+
+    def test_json(self):
+        raw = json.dumps(self.PASS)
+        self.daemon.routes["check"] = (raw + "\n").encode()
+        code, out, _ = self.run_cli("check", "--json")
+        self.assertEqual((code, out), (0, raw + "\n"))
+        resp = copy.deepcopy(self.PASS)
+        resp["check"]["passed"] = False
+        self.daemon.routes["check"] = resp
+        code, out, _ = self.run_cli("check", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["check"]["passed"], False)
+
+    def test_error_replies(self):
+        self.daemon.routes["check"] = {"ok": False, "error": "check_running",
+                                       "message": "A check is already running."}
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("A check is already running.", err)
+        self.daemon.routes.pop("check")                    # an older daemon: unknown_op
+        code, _, err = self.run_cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("version mismatch", err)
+
+
 class TestLearnedUnreachable(CliTestCase):
     def setUp(self):
         super().setUp()

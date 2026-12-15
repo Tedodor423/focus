@@ -61,7 +61,9 @@ daily_minutes = 45
 groups = ["reddit", "x", "linkedin"]
 
 [judge]
-command = ["/home/theo/.local/share/mise/command-wrappers/bin/claude"]   # full path of your claude CLI (`command -v claude`)
+command = ["/usr/bin/claude"]   # your claude CLI (`command -v claude`). If this path disappears
+                                # (updates move it), focusd looks for the same name in the usual
+                                # places and logs what it used; `focus check` tests the judge.
 model = "sonnet"
 timeout_seconds = 90
 policy_file = "/etc/focus/judge.md"

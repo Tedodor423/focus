@@ -1,0 +1,13 @@
+#!/bin/bash
+# focus: after an Omarchy update, test the judge with one real call (`focus check`).
+#
+# Updates move or change the claude CLI that the judge runs (December 2026: from mise
+# to /usr/bin/claude). focusd finds a moved program by itself; this check catches the
+# rest (changed flags, a lost login) right after the update instead of at the next
+# unlock. A failure shows up as a focus warning in the bar and a notification.
+# Linked into ~/.config/omarchy/hooks/post-update.d/ by install-user.sh.
+
+focus=$(command -v focus 2>/dev/null || echo /usr/local/bin/focus)
+[ -x "$focus" ] || exit 0
+("$focus" check >/dev/null 2>&1 &)
+exit 0

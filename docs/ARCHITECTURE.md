@@ -87,7 +87,7 @@ judge_calls_per_hour = 8   # all groups combined; every judge invocation counts
 max_followups = 3          # max "ask" rounds per session; the round after the last one must decide
 
 [judge]
-command = ["/home/theo/.local/share/mise/command-wrappers/bin/claude"]
+command = ["/usr/bin/claude"]   # a path, or a bare name to search for; a path that has gone is searched for by name (§6)
 model = "sonnet"
 timeout_seconds = 90
 policy_file = "/etc/focus/judge.md"
@@ -199,6 +199,10 @@ There is no cooldown after a deny: Theo can ask again straight away (for example
 
 Requesting a group that's already unlocked is allowed and **extends** it: `until = max(until, now) + granted`.
 
+**Finding the claude program (added 2026-12-15).** System updates move the CLI (the Omarchy update of 2026-12-14 moved it from mise to `/usr/bin/claude`, and every unlock failed with "cannot start judge"). `judge.resolve_command` runs before every judge call: a configured path that exists is used as it is; a bare name, or a path that no longer exists (or is no longer an executable file), is looked up by file name in `judge.SEARCH_DIRS` (root-owned places first: `/usr/local/bin`, `/usr/bin`, `/bin`, then the judge user's `~/.local/bin`, `~/.claude/local`, mise and npm/bun dirs). A replacement for a vanished path is logged once as a `config_error` event ("judge.command: X is gone, using Y"). From a root-owned directory it gives no health line, because the judge works and is as trustworthy as before; from the user's home it also stays a `health` line until the config is updated, because the config named one program and a user-writable one is now the judge. Nothing found → `JudgeError` of kind `cannot_start`. The daemon repeats the lookup at start, on reload and once a minute (`_check_command`), so a missing program is a `health` line before anyone needs an unlock. The judge's `PATH` is the found program's directory plus `/usr/local/bin:/usr/bin:/bin`.
+
+**Self-test.** `judge.self_test` is one real `claude -p` call (same argv and environment as a verdict) with a canned prompt and the schema `{ok: boolean}`. It is what the `check` op (§7) runs, and it catches what the lookup can't see: changed CLI flags, a lost login, no network.
+
 **Granted minutes** = min(judge minutes, requested minutes if given, group max, remaining daily budget). If that's under 1 → `refused budget`. The daily budget is the sum of granted minutes from today's `unlock` events; re-locking early refunds nothing.
 
 **Sessions** are held in memory. The id is `secrets.token_hex(8)`, bound to a group, and expires after 10 min. Round 1 is the initial reason; each `reply` adds one round. When the round count reaches `max_followups + 1`, the prompt says "final round: you must grant or deny". An `ask` on that round counts as `deny`.
@@ -285,10 +289,11 @@ Responses (every one has `ok`; errors are `{"ok":false,"error":"<code>","message
           "last":{"t":1793899990.0,"verdict":"working","app":"foot","title":"…","source":"title"},
           "flags_today":3}}
 ```
-`status.health` = a list of short strings describing **persistent** problems, empty when all is well, e.g. `"hosts: refusing to write (two BEGIN markers)"`, `"policy: cannot write /etc/vivaldi/policies/managed/focus.json: …"`, `"config: last reload failed, using previous config"`, `"judge: not logged in"` (cleared by the next successful judge call). The bar plugin shows its warning state when it's non-empty. The daemon also prints every `*_error` event to stderr (journald).
+`status.health` = a list of short strings describing **persistent** problems, empty when all is well, e.g. `"hosts: refusing to write (two BEGIN markers)"`, `"policy: cannot write /etc/vivaldi/policies/managed/focus.json: …"`, `"config: last reload failed, using previous config"`, `"judge: not logged in"` (cleared by the next successful judge call), `"judge: /old/path/claude is gone and no 'claude' program was found in the usual places (set judge.command in the config)"` (cleared when the program is found again, checked once a minute). The bar plugin shows its warning state when it's non-empty. The daemon also prints every `*_error` event to stderr (journald).
 `watch.flags_today` = number of `observe` events since `day_start` with verdict `procrastinating`. `last_seen`/`last` are null until the first observe since daemon start. Group objects also carry `title_patterns`.
 - **unlock/reply:** `{"ok":true,"session":"ab12…","decision":"grant"|"deny"|"ask"|"refused"|"error","message":"…","granted_minutes":15,"until":1793899900.0,"rule":"rate_limit","retry_after":1793899000.0}`. The `granted_minutes`/`until` fields are present only on grant, and `rule`/`retry_after` only on refused (`retry_after` where it applies). After grant, deny, refused or error the session is closed. On `ask` it stays open.
 - **lock:** `{"ok":true,"locked":["youtube"]}`
+- **check** (`{"op":"check"}`): runs the judge self-test (§6) and waits. `{"ok":true,"check":{"t":1793900000.0,"passed":true,"error":null,"command":"/usr/bin/claude","model":"sonnet","seconds":6.2}}`; `command` is the program that was found. Grants nothing, opens no session and takes no rate-limit slot. At most one real call a minute: a repeat within 60 s of the previous check's start returns that result with `"cached":true`. A check that never reached claude (kind `cannot_start`) is not kept, and a config reload forgets the last result, so "fix the config, check again" is always a fresh check. Error `check_running` while one is in flight. A failed check logs `judge_error {error, check:true}` and sets a health line: `"judge: not logged in"`, the missing-program line, or `"judge: self-test failed: …"` (also when the program is there but won't start). The last two kinds are cleared by the next judge call or check that succeeds; the missing-program line by the next lookup that finds it.
 - **log:** `{"ok":true,"events":[ {event}, … ]}`, oldest first
 
 ## 8. Events (`/var/lib/focus/events.jsonl`)
@@ -322,6 +327,7 @@ The log only grows by appending, with fsync on every write. Durations and budget
 | `focus lock [group\|all]` | default `all` |
 | `focus log [-n N] [--today] [--json]` | human-readable timeline |
 | `focus groups` | from status |
+| `focus check [--json]` | `check` op: "Testing the judge…", then `Judge OK: /usr/bin/claude, model sonnet, answered in 6.2 s.` (exit 0) or `Judge FAILED: <error>` plus the command on stderr (exit 1). `--json` prints the reply verbatim; exit 0 only if `check.passed`. `shell/omarchy-post-update.hook` (linked into `~/.config/omarchy/hooks/post-update.d/` by `install-user.sh`) runs it in the background after every Omarchy update. |
 | `focus appeal [penalty-id] [reason…]` | No id: the most recent active penalty (none → "No active penalty.", exit 1). Shows what was caught ("Hacker News – caught 16:20, 24 min left"), prompts "Why was this OK?" if no reason, then the same ask/reply loop as unlock. On grant: "Penalty lifted." |
 | `focus watch [-n N] [--json]` | monitor mode, last check (verdict, app, how long ago; "monitor not reporting" if `last_seen` is null or older than 3 × `title_interval_seconds`), flags today, active penalties with time left, then the last N (default 10) `observe` events via `log` with `types:["observe"]` |
 
